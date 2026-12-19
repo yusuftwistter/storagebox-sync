@@ -62,7 +62,18 @@ Uygulama eşitleme motoru olarak [`rclone`](https://rclone.org/) kullanır:
 
 ## Kaynaktan Derleme
 
-Gereksinimler: **Node.js 22+**, **Rust (stable)** ve Linux için `webkit2gtk-4.1`, `libappindicator`, `librsvg`.
+**Ortak gereksinimler:** Node.js 22+, Rust (stable), `rclone`.
+
+**Linux paketleri:**
+
+| Dağıtım | Komut |
+|---|---|
+| Arch / CachyOS | `sudo pacman -S --needed webkit2gtk-4.1 libappindicator-gtk3 librsvg base-devel` |
+| Debian / Ubuntu | `sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf` |
+
+**Windows:** Visual Studio Build Tools (C++ masaüstü geliştirme iş yükü) ve WebView2 (Windows 11'de hazır gelir).
+
+**Not:** Güncelleme paketlerini imzalamak için `TAURI_SIGNING_PRIVATE_KEY` ortam değişkeni gerekir. Yalnızca geliştirme modu (`tauri dev`) için gerekmez.
 
 ```bash
 git clone https://github.com/yusuftwistter/storagebox-sync.git
