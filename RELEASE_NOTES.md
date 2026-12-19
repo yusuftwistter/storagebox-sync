@@ -1,11 +1,11 @@
-## Storage Box Sync v0.1.1
+## Storage Box Sync v0.1.2
 
 ### Değişiklikler
-- Yeni kurulumda SSH anahtar dosyası yolunun otomatik doldurulması kaldırıldı (artık temiz başlar).
-- Sürüm notları ve dokümantasyon güncellendi.
+- **Anlık dosya izleme:** Eşitlenen klasörlerde bir dosya eklendiğinde, değiştiğinde veya silindiğinde 5 saniye bekleyip (debounce) otomatik eşitler. **Ayarlar** sekmesinden açılıp kapatılabilir.
+- GitHub Actions derlemelerine Rust ve npm önbelleği eklendi.
 
 ### İndirme
-- **Windows:** `Storage.Box.Sync_0.1.1_x64-setup.exe` veya `.msi`
+- **Windows:** `Storage.Box.Sync_0.1.2_x64-setup.exe` veya `.msi`
 - **Linux:** `.AppImage`, `.deb` veya `.rpm`
 
-> **Not:** `v0.1.0` kuruluysa uygulama içinden otomatik güncelleme ile tek tıkla yükseltebilirsin. Detaylar için [README](https://github.com/yusuftwistter/storagebox-sync#readme).
+> **Not:** Önceki sürüm kuruluysa uygulama içinden tek tıkla güncelleyebilirsin. Detaylar için [README](https://github.com/yusuftwistter/storagebox-sync#readme).

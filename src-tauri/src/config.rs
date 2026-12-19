@@ -59,6 +59,7 @@ pub struct Config {
     pub interval_minutes: u64,
     /// bisync --max-delete, percentage of files allowed to be deleted in one run.
     pub max_delete: u32,
+    pub watch_changes: bool,
     pub rclone_path: String,
     pub remote: RemoteConfig,
 }
@@ -69,6 +70,7 @@ impl Default for Config {
             pairs: Vec::new(),
             interval_minutes: 15,
             max_delete: 25,
+            watch_changes: true,
             rclone_path: String::new(),
             remote: RemoteConfig::default(),
         }

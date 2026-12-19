@@ -29,6 +29,7 @@ export interface Config {
   pairs: SyncPair[];
   intervalMinutes: number;
   maxDelete: number;
+  watchChanges: boolean;
   rclonePath: string;
   remote: RemoteConfig;
 }

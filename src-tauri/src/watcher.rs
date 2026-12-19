@@ -1,0 +1,181 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tauri::{AppHandle, Manager};
+use tokio::sync::mpsc;
+
+use crate::config::SyncPair;
+use crate::sync::{self, Engine};
+
+const DEBOUNCE: Duration = Duration::from_secs(5);
+
+fn should_ignore_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "RCLONE_TEST" || name.ends_with(".partial") || name.ends_with(".lck")
+}
+
+fn match_pair<'a>(pairs: &'a [SyncPair], path: &Path) -> Option<&'a SyncPair> {
+    if should_ignore_path(path) {
+        return None;
+    }
+    pairs
+        .iter()
+        .filter(|p| p.enabled && p.initialized)
+        .find(|p| path.starts_with(Path::new(&p.local)))
+}
+
+fn is_relevant_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    )
+}
+
+pub fn start_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+
+        let mut watcher: RecommendedWatcher =
+            match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+                if let Ok(event) = res {
+                    if is_relevant_event(&event.kind) && !event.paths.is_empty() {
+                        let _ = tx.send(event.paths);
+                    }
+                }
+            }) {
+                Ok(w) => w,
+                Err(err) => {
+                    sync::log(&app, None, format!("Dosya izleyici başlatılamadı: {err}"));
+                    return;
+                }
+            };
+
+        let mut watched: HashMap<String, PathBuf> = HashMap::new();
+        let mut pending: HashMap<String, Instant> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+
+        loop {
+            tokio::select! {
+                Some(paths) = rx.recv() => {
+                    let engine = app.state::<Arc<Engine>>();
+                    let config = engine.config();
+                    if !config.watch_changes
+                        || engine.paused.load(Ordering::SeqCst)
+                        || engine.is_running()
+                    {
+                        continue;
+                    }
+                    for path in paths {
+                        if let Some(pair) = match_pair(&config.pairs, &path) {
+                            pending.insert(pair.id.clone(), Instant::now());
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let engine = app.state::<Arc<Engine>>();
+                    let config = engine.config();
+
+                    // Sync watched directories with current config
+                    let desired: HashMap<String, PathBuf> = if config.watch_changes {
+                        config
+                            .pairs
+                            .iter()
+                            .filter(|p| p.enabled && p.initialized)
+                            .map(|p| (p.id.clone(), PathBuf::from(&p.local)))
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+
+                    // Unwatch removed/disabled pairs
+                    let to_remove: Vec<String> = watched
+                        .keys()
+                        .filter(|id| desired.get(*id) != watched.get(*id))
+                        .cloned()
+                        .collect();
+                    for id in to_remove {
+                        if let Some(path) = watched.remove(&id) {
+                            let _ = watcher.unwatch(&path);
+                        }
+                        pending.remove(&id);
+                    }
+
+                    // Watch newly enabled/initialized pairs
+                    for (id, path) in desired {
+                        if !watched.contains_key(&id) && path.is_dir() {
+                            if watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
+                                watched.insert(id, path);
+                            }
+                        }
+                    }
+
+                    if !config.watch_changes
+                        || engine.paused.load(Ordering::SeqCst)
+                        || engine.is_running()
+                    {
+                        continue;
+                    }
+
+                    let ready: Vec<String> = pending
+                        .iter()
+                        .filter(|(_, at)| at.elapsed() >= DEBOUNCE)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+
+                    for id in ready {
+                        pending.remove(&id);
+                        sync::run_all(app.clone(), Some(id), false, false).await;
+                        // Drain events generated by rclone's own local writes during sync
+                        while rx.try_recv().is_ok() {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(id: &str, local: &str, enabled: bool, initialized: bool) -> SyncPair {
+        SyncPair {
+            id: id.into(),
+            name: id.into(),
+            local: local.into(),
+            remote: format!("storagebox:{id}"),
+            enabled,
+            initialized,
+        }
+    }
+
+    #[test]
+    fn matches_only_enabled_and_initialized_pairs() {
+        let pairs = vec![
+            pair("a", "/home/u/Belgeler", true, true),
+            pair("b", "/home/u/Resimler", false, true),
+            pair("c", "/home/u/Yeni", true, false),
+        ];
+        assert_eq!(
+            match_pair(&pairs, Path::new("/home/u/Belgeler/not.txt")).map(|p| p.id.as_str()),
+            Some("a")
+        );
+        assert!(match_pair(&pairs, Path::new("/home/u/Resimler/a.jpg")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Yeni/a.txt")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Diger/a.txt")).is_none());
+    }
+
+    #[test]
+    fn ignores_check_and_temp_files() {
+        let pairs = vec![pair("a", "/home/u/Belgeler", true, true)];
+        assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/RCLONE_TEST")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/file.partial")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/bisync.lck")).is_none());
+    }
+}

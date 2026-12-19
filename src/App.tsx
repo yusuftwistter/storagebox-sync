@@ -647,6 +647,7 @@ function SettingsTab({
 }) {
   const [interval, setIntervalMinutes] = useState(config.intervalMinutes);
   const [maxDelete, setMaxDelete] = useState(config.maxDelete);
+  const [watchChanges, setWatchChanges] = useState(config.watchChanges);
   const [rclonePath, setRclonePath] = useState(config.rclonePath);
   const [version, setVersion] = useState<string>("Kontrol ediliyor…");
   const [autostart, setAutostart] = useState(false);
@@ -692,6 +693,7 @@ function SettingsTab({
       call<Config>("save_settings", {
         intervalMinutes: interval,
         maxDelete,
+        watchChanges,
         rclonePath,
       }),
     );
@@ -754,6 +756,14 @@ function SettingsTab({
             />
           </label>
         </div>
+        <label className="toggle" style={{ marginTop: 12 }}>
+          <input
+            type="checkbox"
+            checked={watchChanges}
+            onChange={(e) => setWatchChanges(e.target.checked)}
+          />
+          Dosya değiştiğinde otomatik eşitle (5 sn bekleme ile)
+        </label>
         <p className="hint">
           Bir eşitlemede dosyaların bu oranından fazlası silinecekse işlem durur ve
           senden onay ister. rclone: {version}

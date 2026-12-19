@@ -1,5 +1,6 @@
 mod config;
 mod sync;
+mod watcher;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -138,11 +139,13 @@ fn save_settings(
     engine: EngineState,
     interval_minutes: u64,
     max_delete: u32,
+    watch_changes: bool,
     rclone_path: String,
 ) -> Result<Config, String> {
     update_config(&app, &engine, |c| {
         c.interval_minutes = interval_minutes.max(1);
         c.max_delete = max_delete.clamp(1, 100);
+        c.watch_changes = watch_changes;
         c.rclone_path = rclone_path.trim().to_string();
     })
 }
@@ -461,6 +464,7 @@ pub fn run() {
                 }
             }
             sync::start_scheduler(app.handle().clone());
+            watcher::start_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

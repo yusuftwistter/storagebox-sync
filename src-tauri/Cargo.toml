@@ -1,6 +1,6 @@
 [package]
 name = "storagebox-sync"
-version = "0.1.1"
+version = "0.1.2"
 description = "Storage Box iki yönlü klasör eşitleme"
 authors = ["Yusuf Yapıcı"]
 edition = "2024"
@@ -24,8 +24,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["process", "io-util", "time", "macros"] }
+tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+notify = "8"
 
 [profile.release]
 codegen-units = 1
