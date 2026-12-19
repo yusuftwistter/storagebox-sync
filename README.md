@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="760" alt="Storage Box Sync Ekran Görüntüsü" />
+  <img src="docs/preview.png" width="760" alt="Storage Box Sync Ekran Görüntüsü" />
 </p>
 
 ---
