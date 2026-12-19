@@ -1,6 +1,6 @@
 [package]
 name = "storagebox-sync"
-version = "0.1.0"
+version = "0.1.1"
 description = "Storage Box iki yönlü klasör eşitleme"
 authors = ["Yusuf Yapıcı"]
 edition = "2024"
