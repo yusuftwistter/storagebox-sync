@@ -60,7 +60,8 @@ Uygulama eşitleme motoru olarak [`rclone`](https://rclone.org/) kullanır:
 
 ---
 
-## Kaynaktan Derleme
+<details>
+<summary><b>Geliştiriciler için: kaynaktan derleme</b></summary>
 
 **Ortak gereksinimler:** Node.js 22+, Rust (stable), `rclone`.
 
@@ -73,24 +74,15 @@ Uygulama eşitleme motoru olarak [`rclone`](https://rclone.org/) kullanır:
 
 **Windows:** Visual Studio Build Tools (C++ masaüstü geliştirme iş yükü) ve WebView2 (Windows 11'de hazır gelir).
 
-**Not:** Güncelleme paketlerini imzalamak için `TAURI_SIGNING_PRIVATE_KEY` ortam değişkeni gerekir. Yalnızca geliştirme modu (`tauri dev`) için gerekmez.
-
 ```bash
 git clone https://github.com/yusuftwistter/storagebox-sync.git
 cd storagebox-sync
 npm install
 
-# Geliştirme modu
-npm run tauri dev
-
-# Kurulum paketi derleme
-npm run tauri build
+npm run tauri dev    # geliştirme modu
+npm run tauri build  # kurulum paketi
 ```
 
----
+> **Not:** `tauri build` güncelleme paketlerini imzalamak için `TAURI_SIGNING_PRIVATE_KEY` ortam değişkenini ister. Yalnızca geliştirme modu için gerekmez.
 
-## Teknoloji
-
-- [Tauri v2](https://v2.tauri.app/) (Rust arka uç)
-- React + TypeScript + Vite
-- [rclone bisync](https://rclone.org/bisync/)
+</details>
