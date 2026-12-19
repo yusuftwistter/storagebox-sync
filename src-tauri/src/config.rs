@@ -23,7 +23,7 @@ impl Default for RemoteConfig {
             port: 23,
             user: String::new(),
             auth: "key".into(),
-            key_file: default_key_file(),
+            key_file: String::new(),
         }
     }
 }
@@ -114,18 +114,6 @@ fn ssh_dir() -> Option<PathBuf> {
         .ok()
         .filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".ssh"))
-}
-
-pub fn default_key_file() -> String {
-    let Some(dir) = ssh_dir() else {
-        return String::new();
-    };
-    ["id_ed25519_storagebox", "id_ed25519", "id_rsa"]
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|key| key.exists())
-        .map(|key| key.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 pub fn known_hosts_file() -> Option<String> {
