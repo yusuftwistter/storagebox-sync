@@ -63,7 +63,37 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Awaited<ReturnType<typeof check>> | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const pendingLogs = useRef<LogLine[]>([]);
+
+  useEffect(() => {
+    const runCheck = () => {
+      check()
+        .then((u) => {
+          if (u) setAvailableUpdate(u);
+        })
+        .catch(() => {});
+    };
+    const initial = window.setTimeout(runCheck, 5000);
+    const periodic = window.setInterval(runCheck, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(periodic);
+    };
+  }, []);
+
+  async function installBannerUpdate() {
+    if (!availableUpdate) return;
+    setInstallingUpdate(true);
+    try {
+      await availableUpdate.downloadAndInstall();
+      await relaunch();
+    } catch (err) {
+      setError(`Güncelleme kurulamadı: ${errorText(err)}`);
+      setInstallingUpdate(false);
+    }
+  }
 
   useEffect(() => {
     invoke<Config>("get_config").then(setConfig).catch((e) => setError(errorText(e)));
@@ -154,6 +184,30 @@ export default function App() {
           </button>
         ))}
       </nav>
+
+      {availableUpdate && (
+        <div className="banner update">
+          <span>
+            Yeni sürüm hazır: <b>v{availableUpdate.version}</b>
+          </span>
+          <div className="actions">
+            <button
+              className="primary"
+              disabled={installingUpdate}
+              onClick={installBannerUpdate}
+            >
+              {installingUpdate ? "İndiriliyor…" : "Şimdi güncelle"}
+            </button>
+            <button
+              className="ghost"
+              disabled={installingUpdate}
+              onClick={() => setAvailableUpdate(null)}
+            >
+              Sonra
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="banner bad" onClick={() => setError(null)} title="Kapatmak için tıkla">
