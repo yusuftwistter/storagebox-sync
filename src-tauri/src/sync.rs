@@ -551,13 +551,14 @@ pub async fn run_all(app: AppHandle, only: Option<String>, force: bool, manual: 
         .filter(|p| p.enabled || only.is_some())
         .collect();
     for pair in targets {
-        let blocked = engine.state_of(&pair.id) == Some(PairState::Blocked);
-        if blocked && !force && only.is_none() {
-            continue;
-        }
         let state = engine.state_of(&pair.id);
         // NeedsInit pairs must go through the initial resync, never a normal bisync.
-        if state == Some(PairState::NeedsInit) || (!force && state == Some(PairState::Blocked)) {
+        if state == Some(PairState::NeedsInit) {
+            continue;
+        }
+        // Automatic runs skip a pair waiting for delete confirmation.
+        // A manual "Tekrar dene" is allowed to run again.
+        if state == Some(PairState::Blocked) && !force && !manual {
             continue;
         }
         run_pair(&app, pair, force).await;

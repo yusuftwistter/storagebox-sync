@@ -218,12 +218,10 @@ fn add_pair(
     local: String,
     remote: String,
 ) -> Result<Config, String> {
-    let mut local = local.trim().to_string();
+    let mut local = local.trim().trim_end_matches(['/', '\\']).to_string();
     // "C:" is a drive-relative path on Windows, not the drive root.
     if local.len() == 2 && local.as_bytes()[1] == b':' {
         local.push('\\');
-    } else {
-        local = local.trim_end_matches(['/', '\\']).to_string();
     }
     let remote = normalize_remote(&remote);
     if local.is_empty() || remote.is_empty() {
@@ -394,28 +392,55 @@ fn write_rclone_option(path: &Path, section: &str, key: &str, value: &str) -> Re
     if !written {
         out.push_str(&format!("{key} = {value}\n"));
     }
-    let tmp = path.with_extension("conf.tmp");
-    std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    config::write_private(&path.with_extension("conf.tmp"), out.as_bytes())?;
+    std::fs::rename(path.with_extension("conf.tmp"), path).map_err(|e| e.to_string())?;
+    config::restrict_file(path);
     Ok(())
 }
 
-fn ensure_host_key(host: &str, port: u16) -> Result<String, String> {
+fn host_known(host: &str, port: u16) -> bool {
+    if config::known_hosts_has(host, port) {
+        return true;
+    }
+    let Some(path) = config::known_hosts_path() else {
+        return false;
+    };
+    if !path.exists() {
+        return false;
+    }
+    let query = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    // ssh-keygen -F also finds hashed known_hosts entries.
+    std::process::Command::new("ssh-keygen")
+        .args(["-F", &query, "-f"])
+        .arg(&path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+async fn ensure_host_key(host: &str, port: u16) -> Result<String, String> {
+    if host.starts_with('-') || host.is_empty() {
+        return Err("Sunucu adı geçersiz".into());
+    }
     let path = config::known_hosts_path().ok_or("Ev klasörü bulunamadı")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        config::restrict_dir(dir);
     }
-    if config::known_hosts_has(host, port) {
+    if host_known(host, port) {
         return Ok(path.to_string_lossy().into_owned());
     }
-    let output = std::process::Command::new("ssh-keyscan")
-        .args(["-p", &port.to_string(), "-T", "10", host])
+    let mut cmd = tokio::process::Command::new("ssh-keyscan");
+    cmd.args(["-p", &port.to_string(), "-T", "10", "--", host]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let output = cmd
         .output()
+        .await
         .map_err(|e| format!("ssh-keyscan çalıştırılamadı: {e}"))?;
     let scanned = String::from_utf8_lossy(&output.stdout);
     let keys: Vec<&str> = scanned
@@ -425,15 +450,15 @@ fn ensure_host_key(host: &str, port: u16) -> Result<String, String> {
     if keys.is_empty() {
         return Err("Sunucu anahtarı alınamadı. İnternet bağlantısını ve sunucu adresini kontrol et.".into());
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    use std::io::Write;
-    for key in keys {
-        writeln!(file, "{key}").map_err(|e| e.to_string())?;
+    let mut existing = std::fs::read(&path).unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        existing.push(b'\n');
     }
+    for key in keys {
+        existing.extend_from_slice(key.as_bytes());
+        existing.push(b'\n');
+    }
+    config::write_private(&path, &existing)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -461,7 +486,10 @@ async fn setup_remote(
     if remote.port == 0 {
         return Err("Port 1 ile 65535 arasında olmalı".into());
     }
-    if remote.host.contains(['\n', '\r', ' ', '=']) || remote.user.contains(['\n', '\r']) {
+    if remote.host.starts_with('-')
+        || remote.host.contains(['\n', '\r', ' ', '='])
+        || remote.user.contains(['\n', '\r'])
+    {
         return Err("Sunucu veya kullanıcı adı geçersiz karakter içeriyor".into());
     }
     if !name
@@ -481,7 +509,7 @@ async fn setup_remote(
         found => found.is_some(),
     };
 
-    let known_hosts = ensure_host_key(&remote.host, remote.port)?;
+    let known_hosts = ensure_host_key(&remote.host, remote.port).await?;
     let conf_path = rclone_config_path(&app).await?;
     let backup = std::fs::read(&conf_path).ok();
 
@@ -547,7 +575,14 @@ async fn setup_remote(
         } else {
             ""
         };
-        return Err(format!("Bağlantı testi başarısız. {hint}"));
+        let detail = out
+            .output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        return Err(format!("Bağlantı testi başarısız. {hint}\n{detail}"));
     }
 
     {
@@ -573,7 +608,7 @@ async fn setup_remote(
 fn restore_rclone_config(path: &Path, backup: Option<&[u8]>) {
     match backup {
         Some(bytes) => {
-            let _ = std::fs::write(path, bytes);
+            let _ = config::write_private(path, bytes);
         }
         None => {
             let _ = std::fs::remove_file(path);

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -65,6 +66,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<Awaited<ReturnType<typeof check>> | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
   const pendingLogs = useRef<LogLine[]>([]);
 
   useEffect(() => {
@@ -73,7 +75,7 @@ export default function App() {
         .then((u) => {
           if (u) setAvailableUpdate(u);
         })
-        .catch(() => {});
+        .catch((err) => setError(`Güncelleme denetlenemedi: ${errorText(err)}`));
     };
     const initial = window.setTimeout(runCheck, 5000);
     const periodic = window.setInterval(runCheck, 6 * 60 * 60 * 1000);
@@ -100,6 +102,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
     invoke<Config>("get_config").then(setConfig).catch((e) => setError(errorText(e)));
     invoke<Snapshot>("get_state").then(setSnapshot).catch(() => {});
     invoke<LogLine[]>("get_logs").then(setLogs).catch(() => {});
@@ -149,6 +152,7 @@ export default function App() {
             <span className="subtitle">
               <span className={`dot ${status.tone}`} />
               {status.label}
+              {appVersion && <span> · v{appVersion}</span>}
             </span>
           </div>
         </div>
@@ -668,7 +672,8 @@ function SettingsTab({
     try {
       const update = await check();
       if (!update) {
-        setUpdateMsg("Uygulama güncel.");
+        const current = await getVersion().catch(() => "");
+        setUpdateMsg(current ? `Uygulama güncel (v${current}).` : "Uygulama güncel.");
         return;
       }
       if (confirm(`Yeni sürüm bulundu (v${update.version}). İndirip kurulsun mu?`)) {

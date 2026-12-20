@@ -67,6 +67,7 @@ pub fn start_watcher(app: AppHandle) {
         let mut watched: HashMap<String, PathBuf> = HashMap::new();
         let mut pending: HashMap<String, Instant> = HashMap::new();
         let mut watch_failed: HashSet<String> = HashSet::new();
+        let mut ticks: u32 = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
@@ -79,16 +80,6 @@ pub fn start_watcher(app: AppHandle) {
                     }
                     // Keep events even while a sync is running. Dropping them loses
                     // edits made in other folders during a long sync.
-                    if engine.is_running() {
-                        for path in &paths {
-                            if let Some(pair) = match_pair(&config.pairs, path)
-                                && !pair_blocked(&engine, &pair.id)
-                            {
-                                pending.insert(pair.id.clone(), Instant::now());
-                            }
-                        }
-                        continue;
-                    }
                     for path in paths {
                         if let Some(pair) = match_pair(&config.pairs, &path)
                             && !pair_blocked(&engine, &pair.id)
@@ -98,6 +89,10 @@ pub fn start_watcher(app: AppHandle) {
                     }
                 }
                 _ = tick.tick() => {
+                    ticks = ticks.wrapping_add(1);
+                    if ticks.is_multiple_of(30) {
+                        watch_failed.clear();
+                    }
                     let engine = app.state::<Arc<Engine>>();
                     let config = engine.config();
 
@@ -126,7 +121,10 @@ pub fn start_watcher(app: AppHandle) {
                     }
 
                     for (id, path) in desired {
-                        if !watched.contains_key(&id) && path.is_dir() {
+                        if !watched.contains_key(&id)
+                            && !watch_failed.contains(&id)
+                            && path.is_dir()
+                        {
                             match watcher.watch(&path, RecursiveMode::Recursive) {
                                 Ok(()) => {
                                     watched.insert(id.clone(), path);
