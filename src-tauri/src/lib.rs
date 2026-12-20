@@ -30,9 +30,23 @@ fn update_config(
     Ok(snapshot)
 }
 
+fn normalize_remote(remote: &str) -> String {
+    let remote = remote.trim().trim_end_matches('/');
+    if let Some((name, path)) = remote.split_once(':') {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() {
+            format!("{name}:")
+        } else {
+            format!("{name}:{path}")
+        }
+    } else {
+        remote.to_string()
+    }
+}
+
 fn remotes_overlap(a: &str, b: &str) -> bool {
-    let a = a.trim_end_matches('/');
-    let b = b.trim_end_matches('/');
+    let a = normalize_remote(a);
+    let b = normalize_remote(b);
     let prefix = |p: &str| {
         if p.ends_with(':') {
             p.to_string()
@@ -40,23 +54,44 @@ fn remotes_overlap(a: &str, b: &str) -> bool {
             format!("{p}/")
         }
     };
-    a == b || a.starts_with(&prefix(b)) || b.starts_with(&prefix(a))
+    a == b || a.starts_with(&prefix(&b)) || b.starts_with(&prefix(&a))
+}
+
+fn has_dotdot(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn same_or_nested(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a = a.to_string_lossy().to_lowercase();
+        let b = b.to_string_lossy().to_lowercase();
+        let a = Path::new(&a);
+        let b = Path::new(&b);
+        a.starts_with(b) || b.starts_with(a)
+    }
+    #[cfg(not(windows))]
+    {
+        a.starts_with(b) || b.starts_with(a)
+    }
 }
 
 fn validate_pair(config: &Config, local: &str, remote: &str) -> Result<(), String> {
+    if has_dotdot(local) || has_dotdot(remote) {
+        return Err("Yollarda \"..\" kullanılamaz".into());
+    }
     let local_path = Path::new(local);
     if !local_path.is_absolute() {
         return Err("Yerel klasör tam yol olmalı (ör. /home/kullanici/Belgeler)".into());
     }
-    if !(remote.contains(':') || Path::new(remote).is_absolute()) {
+    let prefix = format!("{}:", config.remote.name);
+    if remote.starts_with('-') || remote.starts_with(':') || !remote.starts_with(&prefix) {
         return Err(format!(
-            "Uzak konum \"{}:Klasör\" biçiminde olmalı",
-            config.remote.name
+            "Uzak konum \"{prefix}Klasör\" biçiminde olmalı"
         ));
     }
     for pair in &config.pairs {
-        let other = Path::new(&pair.local);
-        if other.starts_with(local_path) || local_path.starts_with(other) {
+        if same_or_nested(Path::new(&pair.local), local_path) {
             return Err(format!(
                 "Bu yerel klasör \"{}\" eşitlemesiyle aynı ya da iç içe",
                 pair.name
@@ -68,6 +103,25 @@ fn validate_pair(config: &Config, local: &str, remote: &str) -> Result<(), Strin
                 pair.name
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_rclone_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err(format!("rclone bulunamadı: {path}"));
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name != "rclone" && name != "rclone.exe" {
+        return Err("rclone yolu rclone veya rclone.exe dosyasını göstermeli".into());
     }
     Ok(())
 }
@@ -105,6 +159,10 @@ mod tests {
         let cfg = config_with(&[("/home/y/Belgeler", "storagebox:Belgeler")]);
         assert!(validate_pair(&cfg, "Belgeler", "storagebox:X").is_err());
         assert!(validate_pair(&cfg, "/home/y/Resimler", "Resimler").is_err());
+        assert!(validate_pair(&cfg, "/home/y/Resimler", ":local:/tmp").is_err());
+        assert!(validate_pair(&cfg, "/home/y/Resimler", "-flag:x").is_err());
+        assert!(validate_pair(&cfg, "/home/y/../etc", "storagebox:X").is_err());
+        assert!(remotes_overlap("storagebox:/Belgeler", "storagebox:Belgeler"));
         assert!(validate_pair(&cfg, "/home/y/Belgeler/Alt", "storagebox:Alt").is_err());
         assert!(validate_pair(&cfg, "/home/y", "storagebox:Ev").is_err());
         assert!(validate_pair(&cfg, "/home/y/Resimler", "storagebox:Belgeler/R").is_err());
@@ -142,11 +200,13 @@ fn save_settings(
     watch_changes: bool,
     rclone_path: String,
 ) -> Result<Config, String> {
+    let rclone_path = rclone_path.trim().to_string();
+    validate_rclone_path(&rclone_path)?;
     update_config(&app, &engine, |c| {
         c.interval_minutes = interval_minutes.max(1);
         c.max_delete = max_delete.clamp(1, 100);
         c.watch_changes = watch_changes;
-        c.rclone_path = rclone_path.trim().to_string();
+        c.rclone_path = rclone_path;
     })
 }
 
@@ -158,8 +218,14 @@ fn add_pair(
     local: String,
     remote: String,
 ) -> Result<Config, String> {
-    let local = local.trim().trim_end_matches(['/', '\\']).to_string();
-    let remote = remote.trim().to_string();
+    let mut local = local.trim().to_string();
+    // "C:" is a drive-relative path on Windows, not the drive root.
+    if local.len() == 2 && local.as_bytes()[1] == b':' {
+        local.push('\\');
+    } else {
+        local = local.trim_end_matches(['/', '\\']).to_string();
+    }
+    let remote = normalize_remote(&remote);
     if local.is_empty() || remote.is_empty() {
         return Err("Yerel klasör ve uzak konum boş olamaz".into());
     }
@@ -280,20 +346,123 @@ async fn test_remote(app: &AppHandle, name: &str) -> Result<sync::RcloneOutput, 
     sync::run_rclone_quiet(app, &args).await
 }
 
+async fn rclone_config_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let out = sync::run_rclone_quiet(app, &["config".into(), "file".into()]).await?;
+    out.output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("Configuration file"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "rclone ayar dosyası bulunamadı".into())
+}
+
+/// Writes one option into rclone.conf directly so secrets never appear in process arguments.
+fn write_rclone_option(path: &Path, section: &str, key: &str, value: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let header = format!("[{section}]");
+    let mut out = String::new();
+    let mut in_section = false;
+    let mut written = false;
+    let mut seen_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section && !written {
+                out.push_str(&format!("{key} = {value}\n"));
+                written = true;
+            }
+            in_section = trimmed == header;
+            seen_section |= in_section;
+        } else if in_section
+            && (trimmed.starts_with(&format!("{key} ")) || trimmed.starts_with(&format!("{key}=")))
+        {
+            if !written {
+                out.push_str(&format!("{key} = {value}\n"));
+                written = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !seen_section {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("\n{header}\ntype = sftp\n"));
+    }
+    if !written {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    let tmp = path.with_extension("conf.tmp");
+    std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn ensure_host_key(host: &str, port: u16) -> Result<String, String> {
+    let path = config::known_hosts_path().ok_or("Ev klasörü bulunamadı")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if config::known_hosts_has(host, port) {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let output = std::process::Command::new("ssh-keyscan")
+        .args(["-p", &port.to_string(), "-T", "10", host])
+        .output()
+        .map_err(|e| format!("ssh-keyscan çalıştırılamadı: {e}"))?;
+    let scanned = String::from_utf8_lossy(&output.stdout);
+    let keys: Vec<&str> = scanned
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .collect();
+    if keys.is_empty() {
+        return Err("Sunucu anahtarı alınamadı. İnternet bağlantısını ve sunucu adresini kontrol et.".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    use std::io::Write;
+    for key in keys {
+        writeln!(file, "{key}").map_err(|e| e.to_string())?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 async fn setup_remote(
     app: AppHandle,
     remote: RemoteConfig,
     password: Option<String>,
 ) -> Result<String, String> {
+    {
+        let engine = app.state::<Arc<Engine>>();
+        if engine.is_running() {
+            return Err("Eşitleme sürerken bağlantı ayarı değiştirilemez".into());
+        }
+    }
     let mut remote = remote;
     remote.name = remote.name.trim().to_string();
     remote.host = remote.host.trim().to_string();
     remote.user = remote.user.trim().to_string();
-    remote.key_file = remote.key_file.trim().to_string();
+    remote.key_file = config::expand_home(remote.key_file.trim());
     let name = remote.name.clone();
     if name.is_empty() || remote.host.is_empty() || remote.user.is_empty() {
         return Err("Bağlantı adı, sunucu ve kullanıcı adı zorunlu".into());
+    }
+    if remote.port == 0 {
+        return Err("Port 1 ile 65535 arasında olmalı".into());
+    }
+    if remote.host.contains(['\n', '\r', ' ', '=']) || remote.user.contains(['\n', '\r']) {
+        return Err("Sunucu veya kullanıcı adı geçersiz karakter içeriyor".into());
     }
     if !name
         .chars()
@@ -312,17 +481,19 @@ async fn setup_remote(
         found => found.is_some(),
     };
 
+    let known_hosts = ensure_host_key(&remote.host, remote.port)?;
+    let conf_path = rclone_config_path(&app).await?;
+    let backup = std::fs::read(&conf_path).ok();
+
     let mut options = vec![
         format!("host={}", remote.host),
         format!("port={}", remote.port),
         format!("user={}", remote.user),
-        "known_hosts_file=".to_string(),
+        format!("known_hosts_file={known_hosts}"),
     ];
     if use_password {
         options.push("key_file=".into());
-        if !password.is_empty() {
-            options.push(format!("pass={}", sync::obscure(&app, &password).await?));
-        } else if !exists {
+        if password.is_empty() && !exists {
             return Err("Şifreyle giriş için şifre girilmeli".into());
         }
     } else {
@@ -336,45 +507,52 @@ async fn setup_remote(
         options.push("pass=".into());
     }
 
-    if exists {
-        set_remote_options(&app, &name, &options).await?;
-    } else {
-        let mut args: Vec<String> = vec!["config".into(), "create".into(), name.clone(), "sftp".into()];
-        args.extend(options);
-        args.extend(["--non-interactive".into(), "--no-obscure".into()]);
-        let out = sync::run_rclone_quiet(&app, &args).await?;
-        if !out.success {
-            return Err("rclone bağlantısı oluşturulamadı".into());
+    let apply = async {
+        if exists {
+            set_remote_options(&app, &name, &options).await?;
+        } else {
+            let mut args: Vec<String> =
+                vec!["config".into(), "create".into(), name.clone(), "sftp".into()];
+            args.extend(options.clone());
+            args.extend(["--non-interactive".into(), "--no-obscure".into()]);
+            let out = sync::run_rclone_quiet(&app, &args).await?;
+            if !out.success {
+                return Err("rclone bağlantısı oluşturulamadı".into());
+            }
         }
-    }
+        if use_password && !password.is_empty() {
+            let obscured = sync::obscure(&app, &password).await?;
+            write_rclone_option(&conf_path, &name, "pass", &obscured)?;
+        }
+        Ok::<(), String>(())
+    };
 
-    {
-        let engine = app.state::<Arc<Engine>>();
-        update_config(&app, &engine, |c| c.remote = remote.clone())?;
+    if let Err(err) = apply.await {
+        restore_rclone_config(&conf_path, backup.as_deref());
+        return Err(err);
     }
 
     let out = test_remote(&app, &name).await?;
     if !out.success {
-        let hint = if out.output.to_lowercase().contains("unable to authenticate") {
+        restore_rclone_config(&conf_path, backup.as_deref());
+        let lower = out.output.to_lowercase();
+        let hint = if lower.contains("unable to authenticate") {
             if use_password {
                 "Şifre yanlış ya da Storage Box'ta SSH desteği kapalı."
             } else {
                 "Anahtar Storage Box'ta yetkili değil. Açık anahtarı (.pub) Hetzner panelindeki SSH keys bölümüne ekle."
             }
+        } else if lower.contains("knownhosts") || lower.contains("key mismatch") || lower.contains("host key") {
+            "Sunucu anahtarı known_hosts kaydıyla uyuşmuyor. Bağlantı güvenlik için durduruldu."
         } else {
             ""
         };
-        return Err(format!("Bağlantı testi başarısız. {hint}\n\n{}", out.output));
+        return Err(format!("Bağlantı testi başarısız. {hint}"));
     }
 
-    let mut host_key_note = "Sunucu anahtarı doğrulaması kapalı (known_hosts kaydı bulunamadı).";
-    if let Some(known_hosts) = config::known_hosts_file() {
-        set_remote_options(&app, &name, &[format!("known_hosts_file={known_hosts}")]).await?;
-        if test_remote(&app, &name).await?.success {
-            host_key_note = "Sunucu anahtarı known_hosts ile doğrulanıyor.";
-        } else {
-            set_remote_options(&app, &name, &["known_hosts_file=".into()]).await?;
-        }
+    {
+        let engine = app.state::<Arc<Engine>>();
+        update_config(&app, &engine, |c| c.remote = remote.clone())?;
     }
 
     let listing = out
@@ -384,11 +562,23 @@ async fn setup_remote(
         .collect::<Vec<_>>()
         .join("\n");
     sync::log(&app, None, format!("\"{name}\" bağlantısı kaydedildi ve test edildi"));
+    let note = "Sunucu anahtarı known_hosts ile doğrulanıyor.";
     Ok(if listing.trim().is_empty() {
-        format!("Bağlantı başarılı (klasör boş). {host_key_note}")
+        format!("Bağlantı başarılı (klasör boş). {note}")
     } else {
-        format!("Bağlantı başarılı. {host_key_note}\nKök klasördekiler:\n{listing}")
+        format!("Bağlantı başarılı. {note}\nKök klasördekiler:\n{listing}")
     })
+}
+
+fn restore_rclone_config(path: &Path, backup: Option<&[u8]>) {
+    match backup {
+        Some(bytes) => {
+            let _ = std::fs::write(path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn show_main(app: &AppHandle) {
@@ -421,7 +611,15 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 engine.paused.store(paused, Ordering::SeqCst);
                 emit_state(app);
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                let engine = app.state::<Arc<Engine>>();
+                if engine.is_running() {
+                    sync::log(app, None, "Eşitleme sürüyor, bitmeden çıkılamaz");
+                    show_main(app);
+                } else {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -458,9 +656,11 @@ pub fn run() {
             let config = config::load(app.handle());
             app.manage(Arc::new(Engine::new(config)));
             build_tray(app)?;
-            if std::env::args().any(|a| a == "--hidden") {
-                if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                if std::env::args().any(|a| a == "--hidden") {
                     window.hide()?;
+                } else {
+                    window.show()?;
                 }
             }
             sync::start_scheduler(app.handle().clone());

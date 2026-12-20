@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
 
 use crate::config::SyncPair;
-use crate::sync::{self, Engine};
+use crate::sync::{self, Engine, PairState};
 
 const DEBOUNCE: Duration = Duration::from_secs(5);
 
@@ -37,16 +37,24 @@ fn is_relevant_event(kind: &EventKind) -> bool {
     )
 }
 
+fn pair_blocked(engine: &Engine, id: &str) -> bool {
+    matches!(
+        engine.snapshot().pairs.get(id).map(|s| s.state),
+        Some(PairState::Blocked | PairState::NeedsInit | PairState::Syncing)
+    )
+}
+
 pub fn start_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
 
         let mut watcher: RecommendedWatcher =
             match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-                if let Ok(event) = res {
-                    if is_relevant_event(&event.kind) && !event.paths.is_empty() {
-                        let _ = tx.send(event.paths);
-                    }
+                if let Ok(event) = res
+                    && is_relevant_event(&event.kind)
+                    && !event.paths.is_empty()
+                {
+                    let _ = tx.send(event.paths);
                 }
             }) {
                 Ok(w) => w,
@@ -58,6 +66,7 @@ pub fn start_watcher(app: AppHandle) {
 
         let mut watched: HashMap<String, PathBuf> = HashMap::new();
         let mut pending: HashMap<String, Instant> = HashMap::new();
+        let mut watch_failed: HashSet<String> = HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
@@ -65,14 +74,25 @@ pub fn start_watcher(app: AppHandle) {
                 Some(paths) = rx.recv() => {
                     let engine = app.state::<Arc<Engine>>();
                     let config = engine.config();
-                    if !config.watch_changes
-                        || engine.paused.load(Ordering::SeqCst)
-                        || engine.is_running()
-                    {
+                    if !config.watch_changes || engine.paused.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    // Keep events even while a sync is running. Dropping them loses
+                    // edits made in other folders during a long sync.
+                    if engine.is_running() {
+                        for path in &paths {
+                            if let Some(pair) = match_pair(&config.pairs, path)
+                                && !pair_blocked(&engine, &pair.id)
+                            {
+                                pending.insert(pair.id.clone(), Instant::now());
+                            }
+                        }
                         continue;
                     }
                     for path in paths {
-                        if let Some(pair) = match_pair(&config.pairs, &path) {
+                        if let Some(pair) = match_pair(&config.pairs, &path)
+                            && !pair_blocked(&engine, &pair.id)
+                        {
                             pending.insert(pair.id.clone(), Instant::now());
                         }
                     }
@@ -81,7 +101,6 @@ pub fn start_watcher(app: AppHandle) {
                     let engine = app.state::<Arc<Engine>>();
                     let config = engine.config();
 
-                    // Sync watched directories with current config
                     let desired: HashMap<String, PathBuf> = if config.watch_changes {
                         config
                             .pairs
@@ -93,7 +112,6 @@ pub fn start_watcher(app: AppHandle) {
                         HashMap::new()
                     };
 
-                    // Unwatch removed/disabled pairs
                     let to_remove: Vec<String> = watched
                         .keys()
                         .filter(|id| desired.get(*id) != watched.get(*id))
@@ -104,13 +122,25 @@ pub fn start_watcher(app: AppHandle) {
                             let _ = watcher.unwatch(&path);
                         }
                         pending.remove(&id);
+                        watch_failed.remove(&id);
                     }
 
-                    // Watch newly enabled/initialized pairs
                     for (id, path) in desired {
                         if !watched.contains_key(&id) && path.is_dir() {
-                            if watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
-                                watched.insert(id, path);
+                            match watcher.watch(&path, RecursiveMode::Recursive) {
+                                Ok(()) => {
+                                    watched.insert(id.clone(), path);
+                                    watch_failed.remove(&id);
+                                }
+                                Err(err) => {
+                                    if watch_failed.insert(id.clone()) {
+                                        sync::log(
+                                            &app,
+                                            None,
+                                            format!("Klasör izlenemedi ({}): {err}", path.display()),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -130,9 +160,30 @@ pub fn start_watcher(app: AppHandle) {
 
                     for id in ready {
                         pending.remove(&id);
-                        sync::run_all(app.clone(), Some(id), false, false).await;
-                        // Drain events generated by rclone's own local writes during sync
-                        while rx.try_recv().is_ok() {}
+                        if pair_blocked(&engine, &id) {
+                            continue;
+                        }
+                        let local = config
+                            .pairs
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.local.clone());
+                        sync::run_all(app.clone(), Some(id.clone()), false, false).await;
+                        // Drop only the events caused by this sync's own writes.
+                        // Keep events that belong to other folders.
+                        while let Ok(paths) = rx.try_recv() {
+                            for path in paths {
+                                let Some(local) = local.as_deref() else { continue };
+                                if path.starts_with(Path::new(local)) {
+                                    continue;
+                                }
+                                if let Some(pair) = match_pair(&config.pairs, &path)
+                                    && !pair_blocked(&engine, &pair.id)
+                                {
+                                    pending.insert(pair.id.clone(), Instant::now());
+                                }
+                            }
+                        }
                     }
                 }
             }

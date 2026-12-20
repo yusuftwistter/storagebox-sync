@@ -155,10 +155,10 @@ pub fn emit_state(app: &AppHandle) {
 
 fn tray_text(snapshot: &Snapshot) -> String {
     let states: Vec<PairState> = snapshot.pairs.values().map(|s| s.state).collect();
-    let summary = if snapshot.paused {
-        "Duraklatıldı"
-    } else if snapshot.running {
+    let summary = if snapshot.running {
         "Eşitleniyor"
+    } else if snapshot.paused {
+        "Duraklatıldı"
     } else if states.contains(&PairState::Offline) {
         "Çevrimdışı"
     } else if states.contains(&PairState::Error) {
@@ -207,22 +207,33 @@ async fn pump<R: AsyncRead + Unpin>(
     sink: Arc<Mutex<Sink>>,
     show_in_log: bool,
 ) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // read_until + lossy decode: rclone can print raw non-UTF-8 bytes in file names.
+    // lines() would stop the reader on the first invalid byte and rclone could die of SIGPIPE.
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
         {
             let mut sink = sink.lock().unwrap();
             if sink.text.len() + line.len() < MAX_OUTPUT_BYTES {
-                sink.text.push_str(&line);
+                sink.text.push_str(line);
                 sink.text.push('\n');
             } else {
                 sink.truncated = true;
             }
         }
         if show_in_log {
-            log(&app, tag.as_deref(), line);
+            log(&app, tag.as_deref(), line.to_string());
         }
     }
 }
@@ -344,6 +355,11 @@ fn classify(output: &str) -> (PairState, String) {
             PairState::Blocked,
             "Çok sayıda dosya silinecek. Silmeler bilerek yapıldıysa onayla".into(),
         )
+    } else if lower.contains("directory not found") {
+        (
+            PairState::Error,
+            "Uzak klasör bulunamadı. İlk eşitlemeyi başlatınca oluşturulur".into(),
+        )
     } else if lower.contains("must run --resync")
         || lower.contains("cannot find prior path1 or path2 listings")
     {
@@ -419,6 +435,58 @@ fn bisync_args(pair: &SyncPair, config: &Config, force: bool) -> Vec<String> {
     args
 }
 
+fn mark_uninitialized(app: &AppHandle, id: &str) {
+    let engine = engine(app);
+    let snapshot = {
+        let mut config = engine.config.lock().unwrap();
+        if let Some(pair) = config.pairs.iter_mut().find(|p| p.id == id) {
+            pair.initialized = false;
+        }
+        config.clone()
+    };
+    let _ = config::save(app, &snapshot);
+}
+
+async fn remote_exists(app: &AppHandle, remote: &str) -> Result<bool, String> {
+    let mut args = vec!["lsf".into(), remote.into(), "--max-depth".into(), "1".into()];
+    args.extend(network_args());
+    let out = run_rclone_quiet(app, &args).await?;
+    if out.success {
+        return Ok(true);
+    }
+    let lower = out.output.to_lowercase();
+    if lower.contains("directory not found") || lower.contains("not found") {
+        Ok(false)
+    } else {
+        let (_, message) = classify(&out.output);
+        Err(message)
+    }
+}
+
+fn preview_local_only(local: &str) -> String {
+    let mut lines = vec![
+        "Uzak klasör henüz yok. İlk eşitlemede oluşturulacak.".to_string(),
+        "Yereldeki dosyalar uzak klasöre kopyalanacak:".to_string(),
+    ];
+    match std::fs::read_dir(local) {
+        Ok(entries) => {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != CHECK_FILE)
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                lines.push("(yerel klasör boş)".into());
+            } else {
+                lines.extend(names.into_iter().take(200));
+            }
+        }
+        Err(_) => lines.push("(yerel klasör okunamadı)".into()),
+    }
+    lines.join("\n")
+}
+
 fn remote_join(remote: &str, name: &str) -> String {
     if remote.ends_with(':') || remote.ends_with('/') {
         format!("{remote}{name}")
@@ -450,6 +518,9 @@ async fn run_pair(app: &AppHandle, pair: &SyncPair, force: bool) {
         Ok(out) => {
             let (state, message) = classify(&out.output);
             log(app, Some(&pair.name), format!("Eşitleme başarısız: {message}"));
+            if state == PairState::NeedsInit {
+                mark_uninitialized(app, &pair.id);
+            }
             engine.set_status(&pair.id, state, Some(message), false);
         }
         Err(err) => {
@@ -484,6 +555,11 @@ pub async fn run_all(app: AppHandle, only: Option<String>, force: bool, manual: 
         if blocked && !force && only.is_none() {
             continue;
         }
+        let state = engine.state_of(&pair.id);
+        // NeedsInit pairs must go through the initial resync, never a normal bisync.
+        if state == Some(PairState::NeedsInit) || (!force && state == Some(PairState::Blocked)) {
+            continue;
+        }
         run_pair(&app, pair, force).await;
     }
 
@@ -499,11 +575,11 @@ pub async fn init_pair(app: AppHandle, id: String, dry_run: bool) -> Result<Stri
     }
     emit_state(&app);
     let result = init_pair_inner(&app, &engine, &id, dry_run).await;
-    if let Err(err) = &result {
-        if engine.state_of(&id) == Some(PairState::Syncing) {
-            let first = err.lines().next().unwrap_or(err).to_string();
-            engine.set_status(&id, PairState::Error, Some(first), false);
-        }
+    if let Err(err) = &result
+        && engine.state_of(&id) == Some(PairState::Syncing)
+    {
+        let first = err.lines().next().unwrap_or(err).to_string();
+        engine.set_status(&id, PairState::Error, Some(first), false);
     }
     engine.running.store(false, Ordering::SeqCst);
     emit_state(&app);
@@ -532,6 +608,17 @@ async fn init_pair_inner(
         }
         std::fs::create_dir_all(&pair.local)
             .map_err(|e| format!("Yerel klasör oluşturulamadı: {e}"))?;
+    }
+
+    if dry_run && !remote_exists(app, &pair.remote).await? {
+        let listing = preview_local_only(&pair.local);
+        engine.set_status(
+            &pair.id,
+            PairState::NeedsInit,
+            Some("Önizleme tamamlandı".into()),
+            false,
+        );
+        return Ok(listing);
     }
 
     if !dry_run {
@@ -570,6 +657,12 @@ async fn init_pair_inner(
         pair.local.clone(),
         pair.remote.clone(),
         "--resync".into(),
+        "--resync-mode".into(),
+        "newer".into(),
+        "--conflict-resolve".into(),
+        "newer".into(),
+        "--conflict-loser".into(),
+        "num".into(),
     ];
     args.extend(common_args());
     if dry_run {
@@ -577,20 +670,27 @@ async fn init_pair_inner(
     }
 
     let out = run_rclone(app, &args, tag).await?;
-    let fallback = if pair.initialized {
-        PairState::Idle
-    } else {
-        PairState::NeedsInit
-    };
     if !out.success {
         let (state, message) = classify(&out.output);
-        let state = if state == PairState::Error { fallback } else { state };
+        let state = if state == PairState::Error {
+            PairState::NeedsInit
+        } else {
+            state
+        };
+        if state == PairState::NeedsInit {
+            mark_uninitialized(app, &pair.id);
+        }
         engine.set_status(&pair.id, state, Some(message.clone()), false);
         return Err(format!("{message}\n\n{}", out.output));
     }
 
     if dry_run {
-        engine.set_status(&pair.id, fallback, Some("Önizleme tamamlandı".into()), false);
+        engine.set_status(
+            &pair.id,
+            PairState::NeedsInit,
+            Some("Önizleme tamamlandı".into()),
+            false,
+        );
     } else {
         let snapshot = {
             let mut config = engine.config.lock().unwrap();
@@ -604,6 +704,25 @@ async fn init_pair_inner(
         log(app, tag, "İlk eşitleme tamamlandı");
     }
     Ok(out.output)
+}
+
+pub fn start_scheduler(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut last_run: Option<Instant> = None;
+        loop {
+            let engine = engine(&app);
+            let interval = Duration::from_secs(engine.config().interval_minutes.max(1) * 60);
+            let due = last_run.is_none_or(|t| t.elapsed() >= interval);
+            if due
+                && !engine.paused.load(Ordering::SeqCst)
+                && run_all(app.clone(), None, false, false).await
+            {
+                last_run = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -647,6 +766,13 @@ mod tests {
     }
 
     #[test]
+    fn missing_remote_dir_is_not_reported_as_resync() {
+        let out = "ERROR : Bisync critical error: directory not found\nERROR : Bisync aborted. Must run --resync to recover.";
+        assert!(state(out) == PairState::Error);
+        assert!(classify(out).1.contains("Uzak klasör"));
+    }
+
+    #[test]
     fn unknown_error_uses_last_meaningful_line() {
         let out = "ERROR : something odd happened\nNOTICE: Failed to bisync: bisync aborted";
         let (s, msg) = classify(out);
@@ -675,23 +801,4 @@ mod tests {
         assert!(!joined.contains("--force"));
         assert!(bisync_args(&pair, &Config::default(), true).contains(&"--force".to_string()));
     }
-}
-
-pub fn start_scheduler(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let mut last_run: Option<Instant> = None;
-        loop {
-            let engine = engine(&app);
-            let interval = Duration::from_secs(engine.config().interval_minutes.max(1) * 60);
-            let due = last_run.is_none_or(|t| t.elapsed() >= interval);
-            if due
-                && !engine.paused.load(Ordering::SeqCst)
-                && run_all(app.clone(), None, false, false).await
-            {
-                last_run = Some(Instant::now());
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
 }

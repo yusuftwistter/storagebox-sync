@@ -37,8 +37,8 @@ const STATE_LABELS: Record<PairState, string> = {
 
 function overall(snapshot: Snapshot | null): { label: string; tone: string } {
   if (!snapshot) return { label: "Yükleniyor", tone: "muted" };
-  if (snapshot.paused) return { label: "Duraklatıldı", tone: "muted" };
   if (snapshot.running) return { label: "Eşitleniyor", tone: "busy" };
+  if (snapshot.paused) return { label: "Duraklatıldı", tone: "muted" };
   const states = Object.values(snapshot.pairs).map((s) => s.state);
   if (states.includes("offline")) return { label: "Çevrimdışı", tone: "warn" };
   if (states.includes("error")) return { label: "Sorun var", tone: "bad" };
@@ -85,6 +85,10 @@ export default function App() {
 
   async function installBannerUpdate() {
     if (!availableUpdate) return;
+    if (snapshot?.running) {
+      setError("Eşitleme sürerken güncelleme kurulamaz. Bitmesini bekle.");
+      return;
+    }
     setInstallingUpdate(true);
     try {
       await availableUpdate.downloadAndInstall();
@@ -461,7 +465,7 @@ function PairsTab({
             </h3>
             <p className="hint">
               {preview.ok
-                ? "Aşağıda ilk eşitlemede yapılacak işlemler var. Hiçbir dosya değiştirilmedi. İlk eşitleme iki taraftaki dosyaları birleştirir, hiçbir dosyayı silmez."
+                ? "Aşağıda ilk eşitlemede yapılacak işlemler var. Hiçbir dosya değiştirilmedi. İlk eşitleme iki taraftaki dosyaları birleştirir ve aynı adlı dosyalardan daha yeni olanı korur. Hiçbir dosya silinmez."
                 : "İşlem tamamlanamadı. Ayrıntılar aşağıda."}
             </p>
             <pre className="output">{preview.output || "Değişiklik yok."}</pre>
@@ -559,7 +563,10 @@ function RemoteTab({
               min={1}
               max={65535}
               value={remote.port}
-              onChange={(e) => set({ port: Number(e.target.value) || 23 })}
+              onChange={(e) => {
+                const port = Number(e.target.value);
+                set({ port: port >= 1 && port <= 65535 ? port : 23 });
+              }}
             />
           </label>
           <label>
@@ -665,6 +672,11 @@ function SettingsTab({
         return;
       }
       if (confirm(`Yeni sürüm bulundu (v${update.version}). İndirip kurulsun mu?`)) {
+        const state = await invoke<Snapshot>("get_state");
+        if (state.running) {
+          setUpdateMsg("Eşitleme sürüyor, bitince tekrar dene.");
+          return;
+        }
         setUpdateMsg(`v${update.version} indiriliyor…`);
         await update.downloadAndInstall();
         await relaunch();

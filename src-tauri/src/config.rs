@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -94,31 +94,130 @@ fn config_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("config.json"))
 }
 
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Expands a leading `~` to the home directory.
+pub fn expand_home(path: &str) -> String {
+    let path = path.trim();
+    if path == "~" {
+        return home_dir()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
 pub fn load(app: &AppHandle) -> Config {
-    config_path(app)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let Some(path) = config_path(app) else {
+        return Config::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Config::default();
+    };
+    match serde_json::from_str(&text) {
+        Ok(config) => config,
+        Err(_) => {
+            // Keep the broken file so the user can recover it instead of silently wiping settings.
+            let backup = path.with_extension("json.corrupt");
+            let _ = std::fs::rename(&path, &backup);
+            Config::default()
+        }
+    }
 }
 
 pub fn save(app: &AppHandle, config: &Config) -> Result<(), String> {
     let path = config_path(app).ok_or("Ayar klasörü bulunamadı")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        restrict_dir(dir);
     }
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    restrict_file(&tmp);
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    restrict_file(&path);
+    Ok(())
+}
+
+fn restrict_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn restrict_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn ssh_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".ssh"))
+    Some(home_dir()?.join(".ssh"))
 }
 
-pub fn known_hosts_file() -> Option<String> {
-    let path = ssh_dir()?.join("known_hosts");
-    path.exists().then(|| path.to_string_lossy().into_owned())
+pub fn known_hosts_path() -> Option<PathBuf> {
+    Some(ssh_dir()?.join("known_hosts"))
+}
+
+/// True if known_hosts already contains an entry for this host (and port, when not 22).
+pub fn known_hosts_has(host: &str, port: u16) -> bool {
+    let Some(path) = known_hosts_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let plain = host.to_string();
+    let bracketed = format!("[{host}]:{port}");
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let Some(names) = line.split_whitespace().next() else {
+            return false;
+        };
+        names.split(',').any(|name| {
+            if port == 22 {
+                name == plain || name == bracketed
+            } else {
+                name == bracketed
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_home_replaces_tilde() {
+        let home = home_dir().unwrap();
+        assert_eq!(
+            expand_home("~/.ssh/id_ed25519"),
+            home.join(".ssh/id_ed25519").to_string_lossy()
+        );
+        assert_eq!(expand_home("/abs/path"), "/abs/path");
+    }
 }
