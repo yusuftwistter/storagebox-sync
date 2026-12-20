@@ -75,7 +75,7 @@ export default function App() {
         .then((u) => {
           if (u) setAvailableUpdate(u);
         })
-        .catch((err) => setError(`Güncelleme denetlenemedi: ${errorText(err)}`));
+        .catch(() => {});
     };
     const initial = window.setTimeout(runCheck, 5000);
     const periodic = window.setInterval(runCheck, 6 * 60 * 60 * 1000);

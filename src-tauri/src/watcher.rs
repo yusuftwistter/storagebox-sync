@@ -67,6 +67,7 @@ pub fn start_watcher(app: AppHandle) {
         let mut watched: HashMap<String, PathBuf> = HashMap::new();
         let mut pending: HashMap<String, Instant> = HashMap::new();
         let mut watch_failed: HashSet<String> = HashSet::new();
+        let mut watch_logged: HashSet<String> = HashSet::new();
         let mut ticks: u32 = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -118,6 +119,7 @@ pub fn start_watcher(app: AppHandle) {
                         }
                         pending.remove(&id);
                         watch_failed.remove(&id);
+                        watch_logged.remove(&id);
                     }
 
                     for (id, path) in desired {
@@ -129,9 +131,11 @@ pub fn start_watcher(app: AppHandle) {
                                 Ok(()) => {
                                     watched.insert(id.clone(), path);
                                     watch_failed.remove(&id);
+                                    watch_logged.remove(&id);
                                 }
                                 Err(err) => {
-                                    if watch_failed.insert(id.clone()) {
+                                    watch_failed.insert(id.clone());
+                                    if watch_logged.insert(id.clone()) {
                                         sync::log(
                                             &app,
                                             None,

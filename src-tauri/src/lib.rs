@@ -414,10 +414,14 @@ fn host_known(host: &str, port: u16) -> bool {
         format!("[{host}]:{port}")
     };
     // ssh-keygen -F also finds hashed known_hosts entries.
-    std::process::Command::new("ssh-keygen")
-        .args(["-F", &query, "-f"])
-        .arg(&path)
-        .output()
+    let mut cmd = std::process::Command::new("ssh-keygen");
+    cmd.args(["-F", &query, "-f"]).arg(&path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
