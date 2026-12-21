@@ -817,6 +817,30 @@ function SettingsTab({
   const [saved, setSaved] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [updating, setUpdating] = useState(false);
+  const [detectingRclone, setDetectingRclone] = useState(false);
+  const [detectMsg, setDetectMsg] = useState<string | null>(null);
+
+  async function autoDetectRclone() {
+    setDetectingRclone(true);
+    setDetectMsg(null);
+    try {
+      const found = await invoke<string>("detect_rclone");
+      setRclonePath(found);
+      setDetectMsg(t.settings.detectedPath(found));
+    } catch (err) {
+      setDetectMsg(errorText(err));
+    } finally {
+      setDetectingRclone(false);
+    }
+  }
+
+  async function browseRclone() {
+    const file = await open({ multiple: false, directory: false });
+    if (typeof file === "string") {
+      setRclonePath(file);
+      setDetectMsg(null);
+    }
+  }
 
   useEffect(() => {
     setLanguage(config.language || "auto");
@@ -958,11 +982,24 @@ function SettingsTab({
           </label>
           <label className="wide">
             {t.settings.rclonePath}
-            <input
-              value={rclonePath}
-              onChange={(e) => setRclonePath(e.target.value)}
-              placeholder="C:\Program Files\rclone\rclone.exe"
-            />
+            <div className="row">
+              <input
+                value={rclonePath}
+                onChange={(e) => setRclonePath(e.target.value)}
+                placeholder="C:\Program Files\rclone\rclone.exe"
+              />
+              <button
+                type="button"
+                disabled={detectingRclone}
+                onClick={autoDetectRclone}
+              >
+                {detectingRclone ? t.settings.detecting : t.settings.autoDetect}
+              </button>
+              <button type="button" onClick={browseRclone}>
+                {t.settings.browse}
+              </button>
+            </div>
+            {detectMsg && <span className="hint">{detectMsg}</span>}
           </label>
           <label className="wide">
             {t.settings.extraExcludes}

@@ -1,5 +1,6 @@
 mod config;
 mod sync;
+mod tray_icon;
 mod watcher;
 
 use std::path::Path;
@@ -375,6 +376,18 @@ fn confirm_deletes(app: AppHandle, id: String) {
 #[tauri::command]
 async fn init_pair(app: AppHandle, id: String, dry_run: bool) -> Result<String, String> {
     sync::init_pair(app, id, dry_run).await
+}
+
+#[tauri::command]
+fn detect_rclone(engine: EngineState) -> Result<String, String> {
+    let en = engine.config().is_en();
+    config::detect_rclone_binary().ok_or_else(|| {
+        if en {
+            "rclone could not be found automatically. Install rclone or select it manually.".into()
+        } else {
+            "rclone otomatik olarak bulunamadı. Kurulumu kontrol et veya elle seç.".into()
+        }
+    })
 }
 
 #[tauri::command]
@@ -922,6 +935,7 @@ pub fn run() {
             let en = config.is_en();
             app.manage(Arc::new(Engine::new(config)));
             build_tray(app, en)?;
+            emit_state(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 if std::env::args().any(|a| a == "--hidden") {
                     window.hide()?;
@@ -955,6 +969,7 @@ pub fn run() {
             cancel_sync,
             confirm_deletes,
             init_pair,
+            detect_rclone,
             rclone_version,
             setup_remote,
         ])

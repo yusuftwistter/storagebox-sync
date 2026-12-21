@@ -88,11 +88,11 @@ impl Default for Config {
 
 impl Config {
     pub fn rclone_binary(&self) -> String {
-        if self.rclone_path.trim().is_empty() {
-            "rclone".into()
-        } else {
-            self.rclone_path.trim().into()
+        let custom = self.rclone_path.trim();
+        if !custom.is_empty() {
+            return custom.into();
         }
+        detect_rclone_binary().unwrap_or_else(|| "rclone".into())
     }
 
     pub fn effective_lang(&self) -> &'static str {
@@ -145,6 +145,103 @@ pub fn normalize_remote_path(remote: &str) -> String {
     } else {
         remote.replace('\\', "/").trim_end_matches('/').to_string()
     }
+}
+
+/// Searches PATH and common platform installation folders (including Windows WinGet/Scoop/Chocolatey)
+/// for the `rclone` binary so elevated installer relaunches or minimal PATH environments still work.
+pub fn detect_rclone_binary() -> Option<String> {
+    #[cfg(windows)]
+    let exe_name = "rclone.exe";
+    #[cfg(not(windows))]
+    let exe_name = "rclone";
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let lad = PathBuf::from(&local_app_data);
+            candidates.push(lad.join("Microsoft").join("WinGet").join("Links").join(exe_name));
+            candidates.push(lad.join("Programs").join("rclone").join(exe_name));
+            let winget_pkgs = lad.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.contains("rclone") {
+                        continue;
+                    }
+                    let pkg_dir = entry.path();
+                    candidates.push(pkg_dir.join(exe_name));
+                    if let Ok(sub_entries) = std::fs::read_dir(&pkg_dir) {
+                        for sub in sub_entries.flatten() {
+                            candidates.push(sub.path().join(exe_name));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(home) = home_dir() {
+            candidates.push(home.join("scoop").join("shims").join(exe_name));
+            candidates.push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(exe_name),
+            );
+            let winget_pkgs = home
+                .join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.contains("rclone") {
+                        continue;
+                    }
+                    let pkg_dir = entry.path();
+                    candidates.push(pkg_dir.join(exe_name));
+                    if let Ok(sub_entries) = std::fs::read_dir(&pkg_dir) {
+                        for sub in sub_entries.flatten() {
+                            candidates.push(sub.path().join(exe_name));
+                        }
+                    }
+                }
+            }
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\rclone\rclone.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\rclone\rclone.exe"));
+        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\rclone.exe"));
+        candidates.push(PathBuf::from(r"C:\rclone\rclone.exe"));
+    }
+
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/usr/bin/rclone"));
+        candidates.push(PathBuf::from("/usr/local/bin/rclone"));
+        candidates.push(PathBuf::from("/snap/bin/rclone"));
+        candidates.push(PathBuf::from("/opt/rclone/rclone"));
+        if let Some(home) = home_dir() {
+            candidates.push(home.join(".local").join("bin").join("rclone"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn config_path(app: &AppHandle) -> Option<PathBuf> {

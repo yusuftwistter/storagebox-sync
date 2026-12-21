@@ -13,6 +13,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 
 use crate::config::{self, Config, SyncPair};
+use crate::tray_icon::{self, TrayBadge};
 
 const MAX_LOG_LINES: usize = 1000;
 const MAX_PENDING_EMIT: usize = 400;
@@ -103,6 +104,7 @@ pub struct Engine {
     statuses: Mutex<HashMap<String, PairStatus>>,
     logs: Mutex<VecDeque<LogLine>>,
     pending_emit: Mutex<VecDeque<LogLine>>,
+    last_tray_badge: Mutex<Option<TrayBadge>>,
     running: AtomicBool,
     pub paused: AtomicBool,
     cancelled: AtomicBool,
@@ -116,6 +118,7 @@ impl Engine {
             statuses: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
             pending_emit: Mutex::new(VecDeque::new()),
+            last_tray_badge: Mutex::new(None),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -264,6 +267,29 @@ fn format_eta(secs: u64, en: bool) -> String {
     }
 }
 
+fn compute_tray_badge(snapshot: &Snapshot) -> TrayBadge {
+    if snapshot.running {
+        return TrayBadge::Syncing;
+    }
+    if snapshot.paused {
+        return TrayBadge::Paused;
+    }
+    if snapshot.pairs.is_empty() {
+        return TrayBadge::None;
+    }
+    let states: Vec<PairState> = snapshot.pairs.values().map(|s| s.state).collect();
+    if states.contains(&PairState::Error) {
+        TrayBadge::Error
+    } else if states.contains(&PairState::Offline)
+        || states.contains(&PairState::Blocked)
+        || states.contains(&PairState::NeedsInit)
+    {
+        TrayBadge::Warn
+    } else {
+        TrayBadge::Ok
+    }
+}
+
 pub fn emit_state(app: &AppHandle) {
     let eng = engine(app);
     let snapshot = eng.snapshot();
@@ -271,6 +297,20 @@ pub fn emit_state(app: &AppHandle) {
 
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(tray_text(&snapshot, en)));
+        let badge = compute_tray_badge(&snapshot);
+        let changed = {
+            let mut prev = eng.last_tray_badge.lock().unwrap();
+            if *prev != Some(badge) {
+                *prev = Some(badge);
+                true
+            } else {
+                false
+            }
+        };
+        if changed && let Some(base_icon) = app.default_window_icon() {
+            let badged = tray_icon::render_badged_icon(base_icon, badge);
+            let _ = tray.set_icon(Some(badged));
+        }
     }
 
     if let Some(window) = app.get_webview_window("main") {

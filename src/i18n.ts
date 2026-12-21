@@ -163,6 +163,10 @@ export interface Strings {
     transfers: string;
     transfersHint: string;
     rclonePath: string;
+    autoDetect: string;
+    detecting: string;
+    browse: string;
+    detectedPath: (path: string) => string;
     extraExcludes: string;
     extraExcludesPlaceholder: string;
     watchChanges: string;
@@ -311,7 +315,11 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       maxDelete: "Onaysız silme sınırı (%)",
       transfers: "Eşzamanlı aktarım sayısı",
       transfersHint: "Çok sayıda küçük dosya için 8 veya 16 önerilir.",
-      rclonePath: "rclone yolu (boş bırakılırsa PATH'teki kullanılır)",
+      rclonePath: "rclone yolu (boş bırakılırsa otomatik bulunur)",
+      autoDetect: "Otomatik bul",
+      detecting: "Aranıyor…",
+      browse: "Seç",
+      detectedPath: (p) => `Bulundu: ${p}`,
       extraExcludes: "Ek hariç tutulan desenler (her satıra bir desen)",
       extraExcludesPlaceholder: "node_modules/**\n.git/**\ndesktop.ini",
       watchChanges: "Dosya değiştiğinde otomatik eşitle (5 sn bekleme ile)",
@@ -460,7 +468,11 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       maxDelete: "Unattended delete limit (%)",
       transfers: "Parallel transfers",
       transfersHint: "8 or 16 is recommended for folders with many small files.",
-      rclonePath: "rclone binary path (leave empty to use PATH)",
+      rclonePath: "rclone binary path (auto-detected if left empty)",
+      autoDetect: "Auto-detect",
+      detecting: "Detecting…",
+      browse: "Browse",
+      detectedPath: (p) => `Found: ${p}`,
       extraExcludes: "Extra exclude patterns (one per line)",
       extraExcludesPlaceholder: "node_modules/**\n.git/**\ndesktop.ini",
       watchChanges: "Auto-sync on file changes (5s debounce)",
