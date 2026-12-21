@@ -452,3 +452,64 @@ button.danger { color: var(--bad); }
   color: var(--muted);
   white-space: nowrap;
 }
+
+.server-pill {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  background: rgba(88, 166, 255, 0.16);
+  color: var(--busy);
+}
+
+.banner.warn-banner {
+  background: rgba(210, 153, 34, 0.14);
+  border: 1px solid rgba(210, 153, 34, 0.35);
+  color: var(--warn);
+  font-size: 13px;
+  cursor: default;
+}
+
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.login-card {
+  width: min(400px, 100%);
+}
+
+.browse-list {
+  margin-top: 10px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0d0d0d;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.browse-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 7px 10px;
+  border-radius: 5px;
+  font-size: 13px;
+}
+.browse-item:hover:not(:disabled) {
+  background: var(--panel-2);
+}

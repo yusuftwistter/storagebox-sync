@@ -38,6 +38,33 @@ export interface Config {
   language: LanguageSetting;
   transfers: number;
   extraExcludes: string[];
+  bindAddress?: string;
+  port?: number;
+  hasPassword?: boolean;
+}
+
+export interface ServerInfo {
+  version: string;
+  platform: string;
+  bindAddress: string;
+  port: number;
+  configDir: string;
+  authEnabled: boolean;
+  authenticated: boolean;
+  isLocalClient: boolean;
+  needsRestart: boolean;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface BrowseResult {
+  current: string;
+  parent: string | null;
+  entries: FsEntry[];
 }
 
 export interface ActiveTransfer {

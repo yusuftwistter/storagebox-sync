@@ -194,6 +194,45 @@ export interface Strings {
     clear: string;
     empty: string;
   };
+  server: {
+    badge: string;
+    logout: string;
+    loginTitle: string;
+    loginHint: string;
+    passwordLabel: string;
+    passwordPlaceholder: string;
+    loginBtn: string;
+    loggingIn: string;
+    wrongPassword: string;
+    noPasswordWarn: string;
+    networkTitle: string;
+    networkHint: string;
+    bindMode: string;
+    bindLocal: string;
+    bindAll: string;
+    bindCustom: string;
+    bindIpLabel: string;
+    portLabel: string;
+    saveNetwork: string;
+    networkSavedRestart: string;
+    authTitle: string;
+    authEnabledHint: string;
+    authDisabledHint: string;
+    newPasswordLabel: string;
+    newPasswordPlaceholder: string;
+    setPasswordBtn: string;
+    clearPasswordBtn: string;
+    clearPasswordConfirm: string;
+    passwordUpdated: string;
+    passwordCleared: string;
+    configDirLabel: string;
+    browseTitleDir: string;
+    browseTitleFile: string;
+    browseUp: string;
+    browseSelectCurrent: string;
+    browseEmpty: string;
+    browseLoading: string;
+  };
 }
 
 export const STRINGS: Record<ResolvedLang, Strings> = {
@@ -349,6 +388,47 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       clear: "Temizle",
       empty: "Kayıt yok.",
     },
+    server: {
+      badge: "Sunucu",
+      logout: "Çıkış",
+      loginTitle: "Web Paneli Girişi",
+      loginHint: "Devam etmek için yönetici şifresini gir.",
+      passwordLabel: "Şifre",
+      passwordPlaceholder: "Yönetici şifresi",
+      loginBtn: "Giriş yap",
+      loggingIn: "Giriş yapılıyor…",
+      wrongPassword: "Şifre hatalı.",
+      noPasswordWarn:
+        "Bu sunucuya uzaktan bağlanıyorsun ve panel şifresi henüz ayarlanmamış. Güvenlik için Ayarlar sekmesinden bir giriş şifresi belirle.",
+      networkTitle: "Ağ Erişimi (Web Paneli)",
+      networkHint:
+        "Yerel kullanım / Reverse Proxy için 127.0.0.1, NetBird / Tailscale / LAN erişimi için 0.0.0.0 (veya özel arayüz IP'si) seç.",
+      bindMode: "Erişim modu",
+      bindLocal: "Sadece bu sunucu (127.0.0.1)",
+      bindAll: "Tüm arayüzler — NetBird / VPN / LAN (0.0.0.0)",
+      bindCustom: "Özel IP adresi",
+      bindIpLabel: "Dinleme IP adresi",
+      portLabel: "Port",
+      saveNetwork: "Ağ ayarını kaydet",
+      networkSavedRestart: "Kaydedildi ✓ Değişikliğin etkili olması için servisi yeniden başlat.",
+      authTitle: "Panel Güvenliği (Şifre)",
+      authEnabledHint: "Web paneli şifre ile korunuyor. Yeni şifre belirleyebilir veya korumayı kaldırabilirsin.",
+      authDisabledHint: "Şu an şifre koruması kapalı. NetBird veya LAN üzerinden erişiyorsan şifre belirlemen önerilir.",
+      newPasswordLabel: "Yeni şifre (en az 4 karakter)",
+      newPasswordPlaceholder: "Yeni yönetici şifresi",
+      setPasswordBtn: "Şifreyi kaydet",
+      clearPasswordBtn: "Şifreyi kaldır",
+      clearPasswordConfirm: "Web paneli şifre koruması kaldırılsın mı?",
+      passwordUpdated: "Şifre güncellendi ✓",
+      passwordCleared: "Şifre koruması kaldırıldı.",
+      configDirLabel: "Ayar klasörü:",
+      browseTitleDir: "Sunucuda klasör seç",
+      browseTitleFile: "Sunucuda dosya seç",
+      browseUp: "Üst klasör",
+      browseSelectCurrent: "Bu klasörü seç",
+      browseEmpty: "Klasör boş.",
+      browseLoading: "Yükleniyor…",
+    },
   },
   en: {
     stateLabels: {
@@ -501,6 +581,47 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       searchPlaceholder: "Search logs…",
       clear: "Clear",
       empty: "No logs yet.",
+    },
+    server: {
+      badge: "Server",
+      logout: "Sign out",
+      loginTitle: "Web Panel Sign In",
+      loginHint: "Enter the administrator password to continue.",
+      passwordLabel: "Password",
+      passwordPlaceholder: "Administrator password",
+      loginBtn: "Sign in",
+      loggingIn: "Signing in…",
+      wrongPassword: "Incorrect password.",
+      noPasswordWarn:
+        "You are accessing this server remotely without a panel password. Set a password in the Settings tab for security.",
+      networkTitle: "Network Access (Web Panel)",
+      networkHint:
+        "Use 127.0.0.1 for localhost / Reverse Proxy, or 0.0.0.0 (or a specific interface IP) for NetBird / Tailscale / LAN access.",
+      bindMode: "Access mode",
+      bindLocal: "Localhost only (127.0.0.1)",
+      bindAll: "All interfaces — NetBird / VPN / LAN (0.0.0.0)",
+      bindCustom: "Custom IP address",
+      bindIpLabel: "Bind IP address",
+      portLabel: "Port",
+      saveNetwork: "Save network settings",
+      networkSavedRestart: "Saved ✓ Restart the service for the new address/port to take effect.",
+      authTitle: "Panel Security (Password)",
+      authEnabledHint: "Web panel is protected by a password. You can change or remove it below.",
+      authDisabledHint: "Password protection is currently off. Setting a password is recommended when exposing over NetBird or LAN.",
+      newPasswordLabel: "New password (at least 4 characters)",
+      newPasswordPlaceholder: "New admin password",
+      setPasswordBtn: "Save password",
+      clearPasswordBtn: "Remove password",
+      clearPasswordConfirm: "Remove web panel password protection?",
+      passwordUpdated: "Password updated ✓",
+      passwordCleared: "Password protection removed.",
+      configDirLabel: "Config directory:",
+      browseTitleDir: "Select folder on server",
+      browseTitleFile: "Select file on server",
+      browseUp: "Up",
+      browseSelectCurrent: "Select this folder",
+      browseEmpty: "Folder is empty.",
+      browseLoading: "Loading…",
     },
   },
 };

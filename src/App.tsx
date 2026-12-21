@@ -1,22 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { getVersion } from "@tauri-apps/api/app";
-import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
 import {
-  disable as disableAutostart,
-  enable as enableAutostart,
-  isEnabled as isAutostartEnabled,
-} from "@tauri-apps/plugin-autostart";
-import { check } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+  apiCheckUpdate,
+  apiDisableAutostart,
+  apiEnableAutostart,
+  apiGetVersion,
+  apiInvoke,
+  apiIsAutostartEnabled,
+  apiListen,
+  apiRelaunch,
+  isAuthRequiredError,
+  isTauri,
+  pickNativePath,
+  reconnectEvents,
+  setAuthRequiredHandler,
+} from "./api";
 import type {
+  BrowseResult,
   Config,
   LanguageSetting,
   LogLine,
   PairStatus,
   RemoteConfig,
   ResolvedLang,
+  ServerInfo,
   Snapshot,
   SyncPair,
   SyncProgress,
@@ -35,6 +41,11 @@ import "./App.css";
 
 type Tab = "pairs" | "remote" | "settings" | "logs";
 type Call = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T | undefined>;
+type BrowseRequest = {
+  directory: boolean;
+  initialPath?: string;
+  onSelect: (path: string) => void;
+};
 
 const MAX_LOGS = 1000;
 
@@ -68,19 +79,67 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [availableUpdate, setAvailableUpdate] = useState<Awaited<ReturnType<typeof check>> | null>(
-    null,
-  );
+  const [availableUpdate, setAvailableUpdate] = useState<Awaited<
+    ReturnType<typeof apiCheckUpdate>
+  > | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState("");
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  const [authNeeded, setAuthNeeded] = useState(false);
+  const [browseReq, setBrowseReq] = useState<BrowseRequest | null>(null);
   const pendingLogs = useRef<LogLine[]>([]);
 
   const lang: ResolvedLang = resolveLang(config?.language);
   const t = STRINGS[lang];
 
+  async function pickPath(
+    directory: boolean,
+    onSelect: (path: string) => void,
+    initialPath?: string,
+  ) {
+    if (isTauri) {
+      const picked = await pickNativePath(directory);
+      if (picked) onSelect(picked);
+    } else {
+      setBrowseReq({ directory, initialPath, onSelect });
+    }
+  }
+
+  async function loadInitialData() {
+    if (!isTauri) {
+      const info = await apiInvoke<ServerInfo>("server_info").catch(() => null);
+      if (info) {
+        setServerInfo(info);
+        setAppVersion(info.version);
+        if (info.authEnabled && !info.authenticated) {
+          setAuthNeeded(true);
+          return;
+        }
+      }
+      setAuthNeeded(false);
+      reconnectEvents();
+    } else {
+      apiGetVersion().then(setAppVersion).catch(() => {});
+    }
+
+    apiInvoke<Config>("get_config")
+      .then(setConfig)
+      .catch((e) => {
+        if (!isAuthRequiredError(e)) setError(errorText(e));
+      });
+    apiInvoke<Snapshot>("get_state").then(setSnapshot).catch(() => {});
+    apiInvoke<LogLine[]>("get_logs").then(setLogs).catch(() => {});
+  }
+
   useEffect(() => {
+    setAuthRequiredHandler(() => setAuthNeeded(true));
+    return () => setAuthRequiredHandler(null);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
     const runCheck = () => {
-      check()
+      apiCheckUpdate()
         .then((u) => {
           if (u) setAvailableUpdate(u);
         })
@@ -103,7 +162,7 @@ export default function App() {
     setInstallingUpdate(true);
     try {
       await availableUpdate.downloadAndInstall();
-      await relaunch();
+      await apiRelaunch();
     } catch (err) {
       setError(`${t.updateBanner.installFailed} ${errorText(err)}`);
       setInstallingUpdate(false);
@@ -111,18 +170,15 @@ export default function App() {
   }
 
   useEffect(() => {
-    getVersion().then(setAppVersion).catch(() => {});
-    invoke<Config>("get_config").then(setConfig).catch((e) => setError(errorText(e)));
-    invoke<Snapshot>("get_state").then(setSnapshot).catch(() => {});
-    invoke<LogLine[]>("get_logs").then(setLogs).catch(() => {});
-    const unlistenState = listen<Snapshot>("state", (e) => setSnapshot(e.payload));
-    const unlistenBatch = listen<LogLine[]>("logs_batch", (e) => {
-      if (e.payload.length > 0) {
-        pendingLogs.current.push(...e.payload);
+    loadInitialData();
+    const unlistenState = apiListen<Snapshot>("state", setSnapshot);
+    const unlistenBatch = apiListen<LogLine[]>("logs_batch", (batch) => {
+      if (batch.length > 0) {
+        pendingLogs.current.push(...batch);
       }
     });
-    const unlistenLog = listen<LogLine>("log", (e) => {
-      pendingLogs.current.push(e.payload);
+    const unlistenLog = apiListen<LogLine>("log", (line) => {
+      pendingLogs.current.push(line);
     });
     const flush = window.setInterval(() => {
       if (pendingLogs.current.length === 0) return;
@@ -143,9 +199,11 @@ export default function App() {
   const call: Call = async <T,>(cmd: string, args?: Record<string, unknown>) => {
     setError(null);
     try {
-      return await invoke<T>(cmd, args);
+      return await apiInvoke<T>(cmd, args);
     } catch (err) {
-      setError(errorText(err));
+      if (!isAuthRequiredError(err)) {
+        setError(errorText(err));
+      }
       return undefined;
     }
   };
@@ -166,13 +224,37 @@ export default function App() {
     }
   }
 
+  async function handleLogout() {
+    await apiInvoke("auth_logout").catch(() => {});
+    setAuthNeeded(true);
+    setConfig(null);
+    setSnapshot(null);
+    setLogs([]);
+  }
+
+  if (!isTauri && authNeeded) {
+    return (
+      <LoginView
+        t={t}
+        version={appVersion}
+        onSuccess={() => {
+          setAuthNeeded(false);
+          loadInitialData();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand">
           <img className="logo" src="/logo.svg" alt="" />
           <div>
-            <h1>Storage Box Sync</h1>
+            <h1>
+              Storage Box Sync
+              {!isTauri && <span className="server-pill">{t.server.badge}</span>}
+            </h1>
             <span className="subtitle">
               <span className={`dot ${status.tone}`} />
               {status.label}
@@ -217,6 +299,11 @@ export default function App() {
               {t.topbar.syncNow}
             </button>
           )}
+          {!isTauri && serverInfo?.authEnabled && (
+            <button className="ghost" onClick={handleLogout}>
+              {t.server.logout}
+            </button>
+          )}
         </div>
       </header>
 
@@ -238,6 +325,12 @@ export default function App() {
           </button>
         ))}
       </nav>
+
+      {!isTauri && serverInfo && !serverInfo.authEnabled && !serverInfo.isLocalClient && (
+        <div className="banner warn-banner">
+          <span>{t.server.noPasswordWarn}</span>
+        </div>
+      )}
 
       {availableUpdate && (
         <div className="banner update">
@@ -279,10 +372,11 @@ export default function App() {
             lang={lang}
             t={t}
             onStopSync={stopSync}
+            pickPath={pickPath}
           />
         )}
         {config && tab === "remote" && (
-          <RemoteTab config={config} onConfig={setConfig} t={t} />
+          <RemoteTab config={config} onConfig={setConfig} t={t} pickPath={pickPath} />
         )}
         {config && tab === "settings" && (
           <SettingsTab
@@ -290,6 +384,12 @@ export default function App() {
             call={call}
             applyConfig={applyConfig}
             t={t}
+            pickPath={pickPath}
+            serverInfo={serverInfo}
+            onRefreshServerInfo={async () => {
+              const info = await apiInvoke<ServerInfo>("server_info").catch(() => null);
+              if (info) setServerInfo(info);
+            }}
           />
         )}
         {tab === "logs" && (
@@ -304,6 +404,172 @@ export default function App() {
           />
         )}
       </main>
+
+      {browseReq && (
+        <ServerBrowseModal
+          request={browseReq}
+          t={t}
+          onClose={() => setBrowseReq(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function LoginView({
+  t,
+  version,
+  onSuccess,
+}: {
+  t: Strings;
+  version: string;
+  onSuccess: () => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiInvoke("auth_login", { password });
+      onSuccess();
+    } catch {
+      setErr(t.server.wrongPassword);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="login-page">
+      <form className="card login-card" onSubmit={submit}>
+        <div className="brand" style={{ marginBottom: 14 }}>
+          <img className="logo" src="/logo.svg" alt="" />
+          <div>
+            <h1>
+              Storage Box Sync <span className="server-pill">{t.server.badge}</span>
+            </h1>
+            {version && <span className="subtitle">v{version}</span>}
+          </div>
+        </div>
+        <h3>{t.server.loginTitle}</h3>
+        <p className="hint">{t.server.loginHint}</p>
+        <div className="stack" style={{ marginTop: 14 }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12, color: "var(--muted)" }}>
+            {t.server.passwordLabel}
+            <input
+              type="password"
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={t.server.passwordPlaceholder}
+            />
+          </label>
+          {err && <div className="hint" style={{ color: "var(--bad)" }}>{err}</div>}
+          <button className="primary" type="submit" disabled={busy || !password}>
+            {busy ? t.server.loggingIn : t.server.loginBtn}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function ServerBrowseModal({
+  request,
+  t,
+  onClose,
+}: {
+  request: BrowseRequest;
+  t: Strings;
+  onClose: () => void;
+}) {
+  const [data, setData] = useState<BrowseResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function load(path?: string) {
+    setLoading(true);
+    setErr(null);
+    try {
+      const res = await apiInvoke<BrowseResult>("browse_fs", {
+        path: path ?? "",
+        dirsOnly: request.directory,
+      });
+      setData(res);
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    load(request.initialPath);
+  }, []);
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{request.directory ? t.server.browseTitleDir : t.server.browseTitleFile}</h3>
+        <div className="row" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            disabled={!data || data.parent === null}
+            onClick={() => data && load(data.parent ?? "")}
+          >
+            ↑ {t.server.browseUp}
+          </button>
+          <input readOnly value={data?.current || "/"} />
+        </div>
+        {err && <div className="hint" style={{ color: "var(--bad)" }}>{err}</div>}
+        <div className="browse-list">
+          {loading ? (
+            <div className="hint">{t.server.browseLoading}</div>
+          ) : data && data.entries.length === 0 ? (
+            <div className="hint">{t.server.browseEmpty}</div>
+          ) : (
+            data?.entries.map((entry) => (
+              <button
+                key={entry.path}
+                type="button"
+                className="browse-item"
+                onClick={() => {
+                  if (entry.isDir) {
+                    load(entry.path);
+                  } else if (!request.directory) {
+                    request.onSelect(entry.path);
+                    onClose();
+                  }
+                }}
+              >
+                <span>{entry.isDir ? "📁" : "📄"}</span>
+                <span>{entry.name}</span>
+              </button>
+            ))
+          )}
+        </div>
+        <div className="card-actions">
+          <button type="button" onClick={onClose}>
+            {t.pairs.close}
+          </button>
+          {request.directory && data?.current && (
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                request.onSelect(data.current);
+                onClose();
+              }}
+            >
+              {t.server.browseSelectCurrent}
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -319,8 +585,7 @@ function ProgressPanel({
 }) {
   const [showFiles, setShowFiles] = useState(false);
 
-  const phaseLabel =
-    (progress && t.phaseLabels[progress.phase]) || t.phaseLabels.listing;
+  const phaseLabel = (progress && t.phaseLabels[progress.phase]) || t.phaseLabels.listing;
   const pct = progress?.percentage ?? null;
   const speed = progress ? formatSpeed(progress.speed, lang) : "";
   const eta = progress ? formatEta(progress.etaSeconds, lang) : "";
@@ -404,6 +669,7 @@ function PairsTab({
   lang,
   t,
   onStopSync,
+  pickPath,
 }: {
   config: Config;
   snapshot: Snapshot | null;
@@ -412,6 +678,7 @@ function PairsTab({
   lang: ResolvedLang;
   t: Strings;
   onStopSync: () => void;
+  pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
 }) {
   const [local, setLocal] = useState("");
   const [remote, setRemote] = useState("");
@@ -423,12 +690,16 @@ function PairsTab({
   } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
-  async function pickLocal() {
-    const dir = await open({ directory: true, multiple: false });
-    if (typeof dir !== "string") return;
-    setLocal(dir);
-    if (!remote) setRemote(`${config.remote.name}:${basename(dir)}`);
-    if (!name) setName(basename(dir));
+  function pickLocal() {
+    pickPath(
+      true,
+      (dir) => {
+        setLocal(dir);
+        if (!remote) setRemote(`${config.remote.name}:${basename(dir)}`);
+        if (!name) setName(basename(dir));
+      },
+      local || undefined,
+    );
   }
 
   async function addPair() {
@@ -443,11 +714,13 @@ function PairsTab({
   async function runInit(pair: SyncPair, dryRun: boolean) {
     setBusy(pair.id);
     try {
-      const output = await invoke<string>("init_pair", { id: pair.id, dryRun });
+      const output = await apiInvoke<string>("init_pair", { id: pair.id, dryRun });
       if (dryRun) setPreview({ pair, output, ok: true });
       else setPreview(null);
     } catch (err) {
-      setPreview({ pair, output: errorText(err), ok: false });
+      if (!isAuthRequiredError(err)) {
+        setPreview({ pair, output: errorText(err), ok: false });
+      }
     } finally {
       await applyConfig(call<Config>("get_config"));
       setBusy(null);
@@ -489,9 +762,7 @@ function PairsTab({
                   : t.stateLabels[st.state]}
               </span>
             </div>
-            {isThisSyncing && (
-              <ProgressPanel progress={st.progress} lang={lang} t={t} />
-            )}
+            {isThisSyncing && <ProgressPanel progress={st.progress} lang={lang} t={t} />}
             <div className="meta">
               {st.lastSync ? `${t.pairs.lastSync} ${st.lastSync}` : t.pairs.neverSynced}
               {st.message && <span className="message"> · {st.message}</span>}
@@ -647,10 +918,12 @@ function RemoteTab({
   config,
   onConfig,
   t,
+  pickPath,
 }: {
   config: Config;
   onConfig: (c: Config) => void;
   t: Strings;
+  pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
 }) {
   const [remote, setRemote] = useState<RemoteConfig>({
     ...config.remote,
@@ -663,25 +936,26 @@ function RemoteTab({
 
   const set = (patch: Partial<RemoteConfig>) => setRemote((r) => ({ ...r, ...patch }));
 
-  async function pickKey() {
-    const file = await open({ multiple: false, directory: false });
-    if (typeof file === "string") set({ keyFile: file });
+  function pickKey() {
+    pickPath(false, (file) => set({ keyFile: file }), remote.keyFile || undefined);
   }
 
   async function save() {
     setBusy(true);
     setResult(null);
     try {
-      const text = await invoke<string>("setup_remote", {
+      const text = await apiInvoke<string>("setup_remote", {
         remote,
         password: remote.auth === "password" && password ? password : null,
       });
       setResult({ ok: true, text });
       setPassword("");
     } catch (err) {
-      setResult({ ok: false, text: errorText(err) });
+      if (!isAuthRequiredError(err)) {
+        setResult({ ok: false, text: errorText(err) });
+      }
     } finally {
-      invoke<Config>("get_config").then(onConfig).catch(() => {});
+      apiInvoke<Config>("get_config").then(onConfig).catch(() => {});
       setBusy(false);
     }
   }
@@ -797,11 +1071,17 @@ function SettingsTab({
   call,
   applyConfig,
   t,
+  pickPath,
+  serverInfo,
+  onRefreshServerInfo,
 }: {
   config: Config;
   call: Call;
   applyConfig: (p: Promise<Config | undefined>) => Promise<Config | undefined>;
   t: Strings;
+  pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
+  serverInfo: ServerInfo | null;
+  onRefreshServerInfo: () => Promise<void>;
 }) {
   const [interval, setIntervalMinutes] = useState(config.intervalMinutes);
   const [maxDelete, setMaxDelete] = useState(config.maxDelete);
@@ -820,11 +1100,28 @@ function SettingsTab({
   const [detectingRclone, setDetectingRclone] = useState(false);
   const [detectMsg, setDetectMsg] = useState<string | null>(null);
 
+  // Server-mode network & auth state
+  const initBind = config.bindAddress || serverInfo?.bindAddress || "127.0.0.1";
+  const [bindMode, setBindMode] = useState<"local" | "all" | "custom">(
+    initBind === "127.0.0.1" ? "local" : initBind === "0.0.0.0" ? "all" : "custom",
+  );
+  const [customBind, setCustomBind] = useState(
+    initBind !== "127.0.0.1" && initBind !== "0.0.0.0" ? initBind : "",
+  );
+  const [port, setPort] = useState(config.port || serverInfo?.port || 8765);
+  const [netMsg, setNetMsg] = useState<string | null>(null);
+  const [newPass, setNewPass] = useState("");
+  const [passMsg, setPassMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLanguage(config.language || "auto");
+  }, [config.language]);
+
   async function autoDetectRclone() {
     setDetectingRclone(true);
     setDetectMsg(null);
     try {
-      const found = await invoke<string>("detect_rclone");
+      const found = await apiInvoke<string>("detect_rclone");
       setRclonePath(found);
       setDetectMsg(t.settings.detectedPath(found));
     } catch (err) {
@@ -834,37 +1131,36 @@ function SettingsTab({
     }
   }
 
-  async function browseRclone() {
-    const file = await open({ multiple: false, directory: false });
-    if (typeof file === "string") {
-      setRclonePath(file);
-      setDetectMsg(null);
-    }
+  function browseRclone() {
+    pickPath(
+      false,
+      (file) => {
+        setRclonePath(file);
+        setDetectMsg(null);
+      },
+      rclonePath || undefined,
+    );
   }
-
-  useEffect(() => {
-    setLanguage(config.language || "auto");
-  }, [config.language]);
 
   async function checkUpdates() {
     setUpdating(true);
     setUpdateMsg(t.settings.checkingUpdates);
     try {
-      const update = await check();
+      const update = await apiCheckUpdate();
       if (!update) {
-        const current = await getVersion().catch(() => "");
+        const current = await apiGetVersion().catch(() => "");
         setUpdateMsg(t.settings.upToDate(current));
         return;
       }
       if (confirm(t.settings.newVersionConfirm(update.version))) {
-        const state = await invoke<Snapshot>("get_state");
+        const state = await apiInvoke<Snapshot>("get_state");
         if (state.running) {
           setUpdateMsg(t.settings.syncRunningUpdateWait);
           return;
         }
         setUpdateMsg(t.settings.downloadingVersion(update.version));
         await update.downloadAndInstall();
-        await relaunch();
+        await apiRelaunch();
       } else {
         setUpdateMsg(t.settings.versionReady(update.version));
       }
@@ -876,13 +1172,15 @@ function SettingsTab({
   }
 
   const checkVersion = () =>
-    invoke<string>("rclone_version")
+    apiInvoke<string>("rclone_version")
       .then(setVersion)
       .catch((err) => setVersion(`${t.settings.notFound} ${errorText(err)}`));
 
   useEffect(() => {
     checkVersion();
-    isAutostartEnabled().then(setAutostart).catch(() => {});
+    if (isTauri) {
+      apiIsAutostartEnabled().then(setAutostart).catch(() => {});
+    }
   }, []);
 
   async function save() {
@@ -907,12 +1205,48 @@ function SettingsTab({
     checkVersion();
   }
 
+  async function saveNetwork() {
+    setNetMsg(null);
+    const bindAddress =
+      bindMode === "local" ? "127.0.0.1" : bindMode === "all" ? "0.0.0.0" : customBind.trim();
+    const next = await applyConfig(
+      call<Config>("save_network", {
+        bindAddress,
+        port,
+      }),
+    );
+    if (next) {
+      setNetMsg(t.server.networkSavedRestart);
+      await onRefreshServerInfo();
+    }
+  }
+
+  async function savePassword() {
+    setPassMsg(null);
+    const ok = await call("set_web_password", { password: newPass });
+    if (ok !== undefined) {
+      setNewPass("");
+      setPassMsg(t.server.passwordUpdated);
+      await onRefreshServerInfo();
+    }
+  }
+
+  async function clearPassword() {
+    if (!confirm(t.server.clearPasswordConfirm)) return;
+    setPassMsg(null);
+    const ok = await call("set_web_password", { password: "" });
+    if (ok !== undefined) {
+      setPassMsg(t.server.passwordCleared);
+      await onRefreshServerInfo();
+    }
+  }
+
   async function toggleAutostart(on: boolean) {
     try {
-      if (on) await enableAutostart();
-      else await disableAutostart();
+      if (on) await apiEnableAutostart();
+      else await apiDisableAutostart();
     } finally {
-      setAutostart(await isAutostartEnabled().catch(() => false));
+      setAutostart(await apiIsAutostartEnabled().catch(() => false));
     }
   }
 
@@ -988,11 +1322,7 @@ function SettingsTab({
                 onChange={(e) => setRclonePath(e.target.value)}
                 placeholder="C:\Program Files\rclone\rclone.exe"
               />
-              <button
-                type="button"
-                disabled={detectingRclone}
-                onClick={autoDetectRclone}
-              >
+              <button type="button" disabled={detectingRclone} onClick={autoDetectRclone}>
                 {detectingRclone ? t.settings.detecting : t.settings.autoDetect}
               </button>
               <button type="button" onClick={browseRclone}>
@@ -1029,24 +1359,118 @@ function SettingsTab({
         </div>
       </div>
 
-      <div className="card">
-        <h3>{t.settings.systemSection}</h3>
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={autostart}
-            onChange={(e) => toggleAutostart(e.target.checked)}
-          />
-          {t.settings.autostart}
-        </label>
-        <p className="hint">{t.settings.trayHint}</p>
-        <div className="card-actions">
-          <button disabled={updating} onClick={checkUpdates}>
-            {updating ? t.settings.checkingUpdates : t.settings.checkUpdates}
-          </button>
-          {updateMsg && <span className="hint">{updateMsg}</span>}
+      {!isTauri ? (
+        <>
+          <div className="card">
+            <h3>{t.server.networkTitle}</h3>
+            <p className="hint">{t.server.networkHint}</p>
+            <div className="grid">
+              <label>
+                {t.server.bindMode}
+                <select
+                  value={bindMode}
+                  onChange={(e) =>
+                    setBindMode(e.target.value as "local" | "all" | "custom")
+                  }
+                >
+                  <option value="local">{t.server.bindLocal}</option>
+                  <option value="all">{t.server.bindAll}</option>
+                  <option value="custom">{t.server.bindCustom}</option>
+                </select>
+              </label>
+              <label>
+                {t.server.portLabel}
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={port}
+                  onChange={(e) => {
+                    const p = Number(e.target.value);
+                    setPort(p >= 1 && p <= 65535 ? p : 8765);
+                  }}
+                />
+              </label>
+              {bindMode === "custom" && (
+                <label className="wide">
+                  {t.server.bindIpLabel}
+                  <input
+                    value={customBind}
+                    onChange={(e) => setCustomBind(e.target.value)}
+                    placeholder="100.94.49.214"
+                  />
+                </label>
+              )}
+            </div>
+            {serverInfo?.configDir && (
+              <p className="hint">
+                {t.server.configDirLabel} <code>{serverInfo.configDir}</code>
+              </p>
+            )}
+            <div className="card-actions">
+              <button className="primary" onClick={saveNetwork}>
+                {t.server.saveNetwork}
+              </button>
+              {netMsg && <span className="hint">{netMsg}</span>}
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>{t.server.authTitle}</h3>
+            <p className="hint">
+              {serverInfo?.authEnabled
+                ? t.server.authEnabledHint
+                : t.server.authDisabledHint}
+            </p>
+            <div className="grid">
+              <label className="wide">
+                {t.server.newPasswordLabel}
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  placeholder={t.server.newPasswordPlaceholder}
+                />
+              </label>
+            </div>
+            <div className="card-actions">
+              <button
+                className="primary"
+                disabled={newPass.length < 4}
+                onClick={savePassword}
+              >
+                {t.server.setPasswordBtn}
+              </button>
+              {serverInfo?.authEnabled && (
+                <button className="danger ghost" onClick={clearPassword}>
+                  {t.server.clearPasswordBtn}
+                </button>
+              )}
+              {passMsg && <span className="hint">{passMsg}</span>}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="card">
+          <h3>{t.settings.systemSection}</h3>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={autostart}
+              onChange={(e) => toggleAutostart(e.target.checked)}
+            />
+            {t.settings.autostart}
+          </label>
+          <p className="hint">{t.settings.trayHint}</p>
+          <div className="card-actions">
+            <button disabled={updating} onClick={checkUpdates}>
+              {updating ? t.settings.checkingUpdates : t.settings.checkUpdates}
+            </button>
+            {updateMsg && <span className="hint">{updateMsg}</span>}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

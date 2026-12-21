@@ -44,10 +44,47 @@ Uygulama eşitleme motoru olarak [`rclone`](https://rclone.org/) kullanır:
 
 ## Kurulum
 
-[Releases](https://github.com/yusuftwistter/storagebox-sync/releases) sayfasından işletim sistemine uygun paketi indir:
+[Releases](https://github.com/yusuftwistter/storagebox-sync/releases) sayfasından ihtiyacına uygun paketi indir:
 
-- **Linux:** `.AppImage` veya `.deb`
+### Masaüstü (Linux & Windows)
+- **Linux:** `.AppImage`, `.deb` veya `.rpm`
 - **Windows:** `.exe` (NSIS) veya `.msi`
+
+### Sunucu Sürümü (Windows Server & Linux Server — Oturumsuz Servis + Web Panel)
+Oturum açmadan (Session 0 / `systemd`) 7/24 çalışan, WebView2 gerektirmeyen, gömülü Web yönetim panelli tek dosya sunucu sürümü:
+
+- **Windows Server:** `storagebox-sync-server-windows-x64.exe`
+- **Linux Server:** `storagebox-sync-server-linux-x64`
+
+**Örnek Windows Server kurulumları (Yönetici PowerShell):**
+
+```powershell
+# 1) Sadece sunucu içinden / Reverse Proxy ile (varsayılan, en güvenli: 127.0.0.1:8765)
+.\storagebox-sync-server-windows-x64.exe install-service
+
+# 2) NetBird / Tailscale VPN üzerinden erişim (sadece VPN alt ağına Firewall kuralıyla)
+.\storagebox-sync-server-windows-x64.exe install-service --bind 0.0.0.0 --port 8765 --firewall-cidr 100.64.0.0/10
+
+# 3) Yerel ağ (LAN) üzerinden erişim
+.\storagebox-sync-server-windows-x64.exe install-service --bind 0.0.0.0 --port 8765 --firewall-cidr LocalSubnet
+
+# Web paneli için yönetici şifresi belirleme (arayüzden de yapılabilir)
+.\storagebox-sync-server-windows-x64.exe set-password "guclu-bir-sifre"
+
+# Servisi kaldırma
+.\storagebox-sync-server-windows-x64.exe uninstall-service
+```
+
+**Örnek Linux Server kurulumu (`systemd`):**
+
+```bash
+chmod +x storagebox-sync-server-linux-x64
+sudo mv storagebox-sync-server-linux-x64 /usr/local/bin/storagebox-sync-server
+sudo storagebox-sync-server install-service --bind 127.0.0.1 --port 8765
+# VPN / LAN için: --bind 0.0.0.0 --port 8765
+```
+
+> **Ağ esnekliği:** Dinleme adresi (`127.0.0.1`, `0.0.0.0` veya özel IP), port ve panel şifresi kurulum sonrasında Web Panel → **Ayarlar** sekmesinden de değiştirilebilir. Ayarlar Windows'ta `C:\ProgramData\StorageBoxSyncServer`, Linux'ta `/etc/storagebox-sync-server` klasöründe tutulur.
 
 ---
 
