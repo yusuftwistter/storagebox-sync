@@ -232,6 +232,10 @@ export interface Strings {
     browseSelectCurrent: string;
     browseEmpty: string;
     browseLoading: string;
+    updateChannelNote: string;
+    downloadUpdate: string;
+    serverUpdateReady: string;
+    checkServerUpdates: string;
   };
 }
 
@@ -428,6 +432,10 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       browseSelectCurrent: "Bu klasörü seç",
       browseEmpty: "Klasör boş.",
       browseLoading: "Yükleniyor…",
+      updateChannelNote: "Sunucu sürümü masaüstü uygulamasından ayrı kanaldan (server-v*) güncellenir.",
+      downloadUpdate: "Sürümü indir",
+      serverUpdateReady: "Yeni sunucu sürümü hazır:",
+      checkServerUpdates: "Sunucu güncellemelerini kontrol et",
     },
   },
   en: {
@@ -622,6 +630,10 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       browseSelectCurrent: "Select this folder",
       browseEmpty: "Folder is empty.",
       browseLoading: "Loading…",
+      updateChannelNote: "Server edition uses its own independent release channel (server-v*).",
+      downloadUpdate: "Download release",
+      serverUpdateReady: "New server version available:",
+      checkServerUpdates: "Check server updates",
     },
   },
 };

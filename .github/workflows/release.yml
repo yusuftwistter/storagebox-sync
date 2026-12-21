@@ -1,4 +1,4 @@
-name: Release
+name: Release Desktop
 
 on:
   push:
@@ -69,78 +69,3 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
-
-  build-server:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            bin_src: server/target/release/storagebox-sync-server
-            asset_name: storagebox-sync-server-linux-x64
-          - platform: windows-latest
-            bin_src: server/target/release/storagebox-sync-server.exe
-            asset_name: storagebox-sync-server-windows-x64.exe
-
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Rust cache (server)
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: "./server -> target"
-          key: server
-
-      - name: Build shared Web UI
-        run: |
-          npm ci
-          npm run build
-
-      - name: Test server
-        run: cargo test --manifest-path server/Cargo.toml
-
-      - name: Build server release binary
-        run: cargo build --release --manifest-path server/Cargo.toml
-
-      - name: Stage server binary
-        shell: bash
-        run: |
-          mkdir -p server-dist
-          cp "${{ matrix.bin_src }}" "server-dist/${{ matrix.asset_name }}"
-
-      - name: Upload server binary artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset_name }}
-          path: server-dist/${{ matrix.asset_name }}
-
-  publish-server-assets:
-    needs: [publish-tauri, build-server]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Download server artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: server-artifacts
-          merge-multiple: true
-
-      - name: Attach server binaries to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          TAG="v${VERSION}"
-          ls -lh server-artifacts/
-          gh release upload "$TAG" server-artifacts/* --clobber

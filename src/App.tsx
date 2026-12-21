@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  apiCheckServerUpdate,
   apiCheckUpdate,
   apiDisableAutostart,
   apiEnableAutostart,
@@ -13,6 +14,7 @@ import {
   pickNativePath,
   reconnectEvents,
   setAuthRequiredHandler,
+  type ServerUpdateInfo,
 } from "./api";
 import type {
   BrowseResult,
@@ -82,6 +84,7 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<Awaited<
     ReturnType<typeof apiCheckUpdate>
   > | null>(null);
+  const [serverUpdate, setServerUpdate] = useState<ServerUpdateInfo | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
@@ -137,21 +140,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isTauri) return;
-    const runCheck = () => {
-      apiCheckUpdate()
+    if (isTauri) {
+      const runCheck = () => {
+        apiCheckUpdate()
+          .then((u) => {
+            if (u) setAvailableUpdate(u);
+          })
+          .catch(() => {});
+      };
+      const initial = window.setTimeout(runCheck, 5000);
+      const periodic = window.setInterval(runCheck, 6 * 60 * 60 * 1000);
+      return () => {
+        window.clearTimeout(initial);
+        window.clearInterval(periodic);
+      };
+    }
+    if (!serverInfo) return;
+    const runServerCheck = () => {
+      apiCheckServerUpdate(serverInfo.version, serverInfo.platform)
         .then((u) => {
-          if (u) setAvailableUpdate(u);
+          if (u) setServerUpdate(u);
         })
         .catch(() => {});
     };
-    const initial = window.setTimeout(runCheck, 5000);
-    const periodic = window.setInterval(runCheck, 6 * 60 * 60 * 1000);
+    const initial = window.setTimeout(runServerCheck, 4000);
+    const periodic = window.setInterval(runServerCheck, 6 * 60 * 60 * 1000);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(periodic);
     };
-  }, []);
+  }, [serverInfo]);
 
   async function installBannerUpdate() {
     if (!availableUpdate) return;
@@ -329,6 +347,27 @@ export default function App() {
       {!isTauri && serverInfo && !serverInfo.authEnabled && !serverInfo.isLocalClient && (
         <div className="banner warn-banner">
           <span>{t.server.noPasswordWarn}</span>
+        </div>
+      )}
+
+      {serverUpdate && (
+        <div className="banner update">
+          <span>
+            {t.server.serverUpdateReady} <b>Storage Box Sync Server v{serverUpdate.version}</b>
+          </span>
+          <div className="actions">
+            <a
+              className="btn-link primary"
+              href={serverUpdate.downloadUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t.server.downloadUpdate}
+            </a>
+            <button className="ghost" onClick={() => setServerUpdate(null)}>
+              {t.updateBanner.later}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1146,6 +1185,18 @@ function SettingsTab({
     setUpdating(true);
     setUpdateMsg(t.settings.checkingUpdates);
     try {
+      if (!isTauri) {
+        const cur = serverInfo?.version ?? "";
+        const plat = serverInfo?.platform ?? "linux";
+        const found = await apiCheckServerUpdate(cur, plat);
+        if (!found) {
+          setUpdateMsg(t.settings.upToDate(cur));
+        } else {
+          setUpdateMsg(`${t.server.serverUpdateReady} v${found.version} (${found.tag})`);
+          window.open(found.releaseUrl, "_blank", "noopener,noreferrer");
+        }
+        return;
+      }
       const update = await apiCheckUpdate();
       if (!update) {
         const current = await apiGetVersion().catch(() => "");
@@ -1448,6 +1499,17 @@ function SettingsTab({
                 </button>
               )}
               {passMsg && <span className="hint">{passMsg}</span>}
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>{t.settings.systemSection}</h3>
+            <p className="hint">{t.server.updateChannelNote}</p>
+            <div className="card-actions">
+              <button disabled={updating} onClick={checkUpdates}>
+                {updating ? t.settings.checkingUpdates : t.server.checkServerUpdates}
+              </button>
+              {updateMsg && <span className="hint">{updateMsg}</span>}
             </div>
           </div>
         </>

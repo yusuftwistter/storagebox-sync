@@ -46,12 +46,13 @@ Uygulama eşitleme motoru olarak [`rclone`](https://rclone.org/) kullanır:
 
 [Releases](https://github.com/yusuftwistter/storagebox-sync/releases) sayfasından ihtiyacına uygun paketi indir:
 
-### Masaüstü (Linux & Windows)
+### Masaüstü (`Storage Box Sync v*`)
 - **Linux:** `.AppImage`, `.deb` veya `.rpm`
 - **Windows:** `.exe` (NSIS) veya `.msi`
+- Güncelleme kanalı: `v*` (`latest.json`)
 
-### Sunucu Sürümü (Windows Server & Linux Server — Oturumsuz Servis + Web Panel)
-Oturum açmadan (Session 0 / `systemd`) 7/24 çalışan, WebView2 gerektirmeyen, gömülü Web yönetim panelli tek dosya sunucu sürümü:
+### Sunucu Sürümü (`Storage Box Sync Server server-v*`)
+Oturum açmadan (Session 0 / `systemd`) 7/24 çalışan, WebView2 gerektirmeyen, gömülü Web yönetim panelli tek dosya sunucu sürümü (masaüstü sürümünden bağımsız sürüm ve güncelleme kanalı `server-v*` / `server-latest.json`):
 
 - **Windows Server:** `storagebox-sync-server-windows-x64.exe`
 - **Linux Server:** `storagebox-sync-server-linux-x64`

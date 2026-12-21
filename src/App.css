@@ -513,3 +513,19 @@ button.danger { color: var(--bad); }
 .browse-item:hover:not(:disabled) {
   background: var(--panel-2);
 }
+
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  border-radius: 6px;
+  padding: 8px 14px;
+  font: inherit;
+}
+.btn-link.primary {
+  background: var(--accent);
+  color: #fff;
+}
+.btn-link.primary:hover {
+  background: var(--accent-hover);
+}

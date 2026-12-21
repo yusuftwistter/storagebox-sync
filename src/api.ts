@@ -148,6 +148,61 @@ export async function apiDisableAutostart(): Promise<void> {
   if (isTauri) await tauriDisableAutostart();
 }
 
+export interface ServerUpdateInfo {
+  version: string;
+  tag: string;
+  releaseUrl: string;
+  downloadUrl: string;
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Checks the dedicated `server-v*` release channel (independent of Desktop `v*` releases). */
+export async function apiCheckServerUpdate(
+  currentVersion: string,
+  platform: string,
+): Promise<ServerUpdateInfo | null> {
+  if (isTauri) return null;
+  const res = await fetch(
+    "https://api.github.com/repos/yusuftwistter/storagebox-sync/releases?per_page=20",
+    { headers: { Accept: "application/vnd.github+json" } },
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const releases = (await res.json()) as Array<{
+    tag_name: string;
+    draft: boolean;
+    html_url: string;
+    assets?: Array<{ name: string; browser_download_url: string }>;
+  }>;
+  const latest = releases.find(
+    (r) => !r.draft && typeof r.tag_name === "string" && r.tag_name.startsWith("server-v"),
+  );
+  if (!latest) return null;
+  const latestVer = latest.tag_name.slice("server-v".length);
+  if (currentVersion && compareSemver(latestVer, currentVersion) <= 0) {
+    return null;
+  }
+  const wantName =
+    platform === "windows"
+      ? "storagebox-sync-server-windows-x64.exe"
+      : "storagebox-sync-server-linux-x64";
+  const asset = latest.assets?.find((a) => a.name === wantName);
+  return {
+    version: latestVer,
+    tag: latest.tag_name,
+    releaseUrl: latest.html_url,
+    downloadUrl: asset?.browser_download_url ?? latest.html_url,
+  };
+}
+
 export async function apiCheckUpdate() {
   if (!isTauri) return null;
   return tauriCheckUpdate();
