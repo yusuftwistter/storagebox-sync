@@ -5,7 +5,17 @@
 <h1 align="center">Storage Box Sync</h1>
 
 <p align="center">
-  Hetzner Storage Box (ve diğer SFTP sunucuları) için <b>Linux</b> ve <b>Windows</b> üzerinde çalışan, sistem tepsisi destekli iki yönlü klasör eşitleme uygulaması.
+  Hetzner Storage Box (ve diğer SFTP sunucuları) için <b>Linux</b> ve <b>Windows</b> üzerinde çalışan, sistem tepsisi destekli iki yönlü klasör eşitleme uygulaması ve <b>Windows Server / Linux</b> için oturumsuz servis + Web Panel sürümü.
+</p>
+
+<p align="center">
+  <a href="https://github.com/yusuftwistter/storagebox-sync/releases/latest">
+    <img src="https://img.shields.io/github/v/release/yusuftwistter/storagebox-sync?label=Masa%C3%BCst%C3%BC%20%28Desktop%29&color=d50c2d&style=for-the-badge" alt="Masaüstü Sürümü İndir" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/yusuftwistter/storagebox-sync/releases?q=server-v">
+    <img src="https://img.shields.io/github/v/release/yusuftwistter/storagebox-sync?filter=server-v*&label=Sunucu%20%28Server%29&color=2f81f7&style=for-the-badge" alt="Sunucu Sürümü İndir" />
+  </a>
 </p>
 
 <p align="center">
