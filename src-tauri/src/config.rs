@@ -62,6 +62,12 @@ pub struct Config {
     pub watch_changes: bool,
     pub rclone_path: String,
     pub remote: RemoteConfig,
+    /// "auto", "tr", or "en".
+    pub language: String,
+    /// rclone --transfers concurrency (1..=32).
+    pub transfers: u32,
+    /// Additional user-configured rclone --exclude patterns.
+    pub extra_excludes: Vec<String>,
 }
 
 impl Default for Config {
@@ -73,6 +79,9 @@ impl Default for Config {
             watch_changes: true,
             rclone_path: String::new(),
             remote: RemoteConfig::default(),
+            language: "auto".into(),
+            transfers: 8,
+            extra_excludes: Vec::new(),
         }
     }
 }
@@ -84,6 +93,57 @@ impl Config {
         } else {
             self.rclone_path.trim().into()
         }
+    }
+
+    pub fn effective_lang(&self) -> &'static str {
+        match self.language.trim().to_ascii_lowercase().as_str() {
+            "en" => "en",
+            "tr" => "tr",
+            _ => {
+                let env_lang = std::env::var("LC_ALL")
+                    .or_else(|_| std::env::var("LANG"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if env_lang.starts_with("en") {
+                    "en"
+                } else {
+                    "tr"
+                }
+            }
+        }
+    }
+
+    pub fn is_en(&self) -> bool {
+        self.effective_lang() == "en"
+    }
+}
+
+/// Normalizes a remote path so Windows backslashes and duplicate slashes never leak to rclone or Linux.
+pub fn normalize_remote_path(remote: &str) -> String {
+    let remote = remote.trim();
+    if let Some((name, raw_path)) = remote.split_once(':') {
+        let mut collapsed = String::with_capacity(raw_path.len());
+        let mut prev_slash = false;
+        for ch in raw_path.chars() {
+            let c = if ch == '\\' { '/' } else { ch };
+            if c == '/' {
+                if !prev_slash {
+                    collapsed.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                collapsed.push(c);
+                prev_slash = false;
+            }
+        }
+        let path = collapsed.trim_matches('/');
+        if path.is_empty() {
+            format!("{name}:")
+        } else {
+            format!("{name}:{path}")
+        }
+    } else {
+        remote.replace('\\', "/").trim_end_matches('/').to_string()
     }
 }
 
@@ -125,8 +185,14 @@ pub fn load(app: &AppHandle) -> Config {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Config::default();
     };
-    match serde_json::from_str(&text) {
-        Ok(config) => config,
+    match serde_json::from_str::<Config>(&text) {
+        Ok(mut config) => {
+            for pair in &mut config.pairs {
+                pair.remote = normalize_remote_path(&pair.remote);
+            }
+            config.transfers = config.transfers.clamp(1, 32);
+            config
+        }
         Err(_) => {
             // Keep the broken file so the user can recover it instead of silently wiping settings.
             let backup = path.with_extension("json.corrupt");
@@ -237,5 +303,18 @@ mod tests {
             home.join(".ssh/id_ed25519").to_string_lossy()
         );
         assert_eq!(expand_home("/abs/path"), "/abs/path");
+    }
+
+    #[test]
+    fn normalize_remote_converts_backslashes_and_slashes() {
+        assert_eq!(
+            normalize_remote_path(r"storagebox:Yapıcı Metal\İş Bilgisayarım\Powermill\"),
+            "storagebox:Yapıcı Metal/İş Bilgisayarım/Powermill"
+        );
+        assert_eq!(
+            normalize_remote_path("storagebox:///Belgeler//Alt/"),
+            "storagebox:Belgeler/Alt"
+        );
+        assert_eq!(normalize_remote_path("storagebox:\\"), "storagebox:");
     }
 }

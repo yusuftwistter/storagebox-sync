@@ -31,17 +31,7 @@ fn update_config(
 }
 
 fn normalize_remote(remote: &str) -> String {
-    let remote = remote.trim().trim_end_matches('/');
-    if let Some((name, path)) = remote.split_once(':') {
-        let path = path.trim_start_matches('/');
-        if path.is_empty() {
-            format!("{name}:")
-        } else {
-            format!("{name}:{path}")
-        }
-    } else {
-        remote.to_string()
-    }
+    config::normalize_remote_path(remote)
 }
 
 fn remotes_overlap(a: &str, b: &str) -> bool {
@@ -77,43 +67,72 @@ fn same_or_nested(a: &Path, b: &Path) -> bool {
 }
 
 fn validate_pair(config: &Config, local: &str, remote: &str) -> Result<(), String> {
+    let en = config.is_en();
     if has_dotdot(local) || has_dotdot(remote) {
-        return Err("Yollarda \"..\" kullanılamaz".into());
+        return Err(if en {
+            "Paths cannot contain \"..\"".into()
+        } else {
+            "Yollarda \"..\" kullanılamaz".into()
+        });
     }
     let local_path = Path::new(local);
     if !local_path.is_absolute() {
-        return Err("Yerel klasör tam yol olmalı (ör. /home/kullanici/Belgeler)".into());
+        return Err(if en {
+            "Local folder must be an absolute path (e.g. /home/user/Documents)".into()
+        } else {
+            "Yerel klasör tam yol olmalı (ör. /home/kullanici/Belgeler)".into()
+        });
     }
     let prefix = format!("{}:", config.remote.name);
     if remote.starts_with('-') || remote.starts_with(':') || !remote.starts_with(&prefix) {
-        return Err(format!(
-            "Uzak konum \"{prefix}Klasör\" biçiminde olmalı"
-        ));
+        return Err(if en {
+            format!("Remote path must be in \"{prefix}Folder\" format")
+        } else {
+            format!("Uzak konum \"{prefix}Klasör\" biçiminde olmalı")
+        });
     }
     for pair in &config.pairs {
         if same_or_nested(Path::new(&pair.local), local_path) {
-            return Err(format!(
-                "Bu yerel klasör \"{}\" eşitlemesiyle aynı ya da iç içe",
-                pair.name
-            ));
+            return Err(if en {
+                format!(
+                    "This local folder overlaps or is nested with \"{}\"",
+                    pair.name
+                )
+            } else {
+                format!(
+                    "Bu yerel klasör \"{}\" eşitlemesiyle aynı ya da iç içe",
+                    pair.name
+                )
+            });
         }
         if remotes_overlap(remote, &pair.remote) {
-            return Err(format!(
-                "Bu uzak konum \"{}\" eşitlemesiyle aynı ya da iç içe",
-                pair.name
-            ));
+            return Err(if en {
+                format!(
+                    "This remote path overlaps or is nested with \"{}\"",
+                    pair.name
+                )
+            } else {
+                format!(
+                    "Bu uzak konum \"{}\" eşitlemesiyle aynı ya da iç içe",
+                    pair.name
+                )
+            });
         }
     }
     Ok(())
 }
 
-fn validate_rclone_path(path: &str) -> Result<(), String> {
+fn validate_rclone_path(path: &str, en: bool) -> Result<(), String> {
     if path.is_empty() {
         return Ok(());
     }
     let file = Path::new(path);
     if !file.is_file() {
-        return Err(format!("rclone bulunamadı: {path}"));
+        return Err(if en {
+            format!("rclone not found: {path}")
+        } else {
+            format!("rclone bulunamadı: {path}")
+        });
     }
     let name = file
         .file_name()
@@ -121,7 +140,11 @@ fn validate_rclone_path(path: &str) -> Result<(), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if name != "rclone" && name != "rclone.exe" {
-        return Err("rclone yolu rclone veya rclone.exe dosyasını göstermeli".into());
+        return Err(if en {
+            "rclone path must point to rclone or rclone.exe".into()
+        } else {
+            "rclone yolu rclone veya rclone.exe dosyasını göstermeli".into()
+        });
     }
     Ok(())
 }
@@ -149,6 +172,7 @@ mod tests {
     fn remote_overlap_rules() {
         assert!(remotes_overlap("storagebox:Belgeler", "storagebox:Belgeler/"));
         assert!(remotes_overlap("storagebox:Belgeler/Alt", "storagebox:Belgeler"));
+        assert!(remotes_overlap(r"storagebox:Belgeler\Alt", "storagebox:Belgeler/Alt"));
         assert!(remotes_overlap("storagebox:", "storagebox:Belgeler"));
         assert!(!remotes_overlap("storagebox:Belgeler", "storagebox:Belgeler2"));
         assert!(!remotes_overlap("storagebox:Belgeler", "gdrive:Belgeler"));
@@ -199,15 +223,57 @@ fn save_settings(
     max_delete: u32,
     watch_changes: bool,
     rclone_path: String,
+    transfers: Option<u32>,
+    extra_excludes: Option<Vec<String>>,
+    language: Option<String>,
 ) -> Result<Config, String> {
+    let en = engine.config().is_en();
     let rclone_path = rclone_path.trim().to_string();
-    validate_rclone_path(&rclone_path)?;
-    update_config(&app, &engine, |c| {
+    validate_rclone_path(&rclone_path, en)?;
+    let normalized_lang = language.map(|l| match l.trim().to_ascii_lowercase().as_str() {
+        "en" => "en".to_string(),
+        "tr" => "tr".to_string(),
+        _ => "auto".to_string(),
+    });
+    let cleaned_excludes = extra_excludes.map(|list| {
+        list.into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .collect::<Vec<_>>()
+    });
+    let updated = update_config(&app, &engine, |c| {
         c.interval_minutes = interval_minutes.max(1);
         c.max_delete = max_delete.clamp(1, 100);
         c.watch_changes = watch_changes;
         c.rclone_path = rclone_path;
-    })
+        if let Some(t) = transfers {
+            c.transfers = t.clamp(1, 32);
+        }
+        if let Some(ex) = cleaned_excludes {
+            c.extra_excludes = ex;
+        }
+        if let Some(lang) = normalized_lang {
+            c.language = lang;
+        }
+    })?;
+    refresh_tray_menu(&app, updated.is_en());
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_language(
+    app: AppHandle,
+    engine: EngineState,
+    language: String,
+) -> Result<Config, String> {
+    let lang = match language.trim().to_ascii_lowercase().as_str() {
+        "en" => "en".to_string(),
+        "tr" => "tr".to_string(),
+        _ => "auto".to_string(),
+    };
+    let updated = update_config(&app, &engine, |c| c.language = lang)?;
+    refresh_tray_menu(&app, updated.is_en());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -218,6 +284,7 @@ fn add_pair(
     local: String,
     remote: String,
 ) -> Result<Config, String> {
+    let en = engine.config().is_en();
     let mut local = local.trim().trim_end_matches(['/', '\\']).to_string();
     // "C:" is a drive-relative path on Windows, not the drive root.
     if local.len() == 2 && local.as_bytes()[1] == b':' {
@@ -225,7 +292,11 @@ fn add_pair(
     }
     let remote = normalize_remote(&remote);
     if local.is_empty() || remote.is_empty() {
-        return Err("Yerel klasör ve uzak konum boş olamaz".into());
+        return Err(if en {
+            "Local folder and remote path cannot be empty".into()
+        } else {
+            "Yerel klasör ve uzak konum boş olamaz".into()
+        });
     }
     validate_pair(&engine.config(), &local, &remote)?;
 
@@ -254,8 +325,13 @@ fn add_pair(
 
 #[tauri::command]
 fn remove_pair(app: AppHandle, engine: EngineState, id: String) -> Result<Config, String> {
+    let en = engine.config().is_en();
     if engine.is_running() {
-        return Err("Eşitleme sürerken klasör kaldırılamaz".into());
+        return Err(if en {
+            "Cannot remove a folder while sync is running".into()
+        } else {
+            "Eşitleme sürerken klasör kaldırılamaz".into()
+        });
     }
     engine.forget(&id);
     update_config(&app, &engine, |c| c.pairs.retain(|p| p.id != id))
@@ -287,6 +363,11 @@ fn sync_now(app: AppHandle, id: Option<String>) {
 }
 
 #[tauri::command]
+fn cancel_sync(app: AppHandle) -> bool {
+    sync::cancel_current(&app)
+}
+
+#[tauri::command]
 fn confirm_deletes(app: AppHandle, id: String) {
     tauri::async_runtime::spawn(sync::run_all(app, Some(id), true, true));
 }
@@ -298,13 +379,20 @@ async fn init_pair(app: AppHandle, id: String, dry_run: bool) -> Result<String, 
 
 #[tauri::command]
 async fn rclone_version(app: AppHandle) -> Result<String, String> {
+    let en = app.state::<Arc<Engine>>().config().is_en();
     let out = sync::run_rclone_quiet(&app, &["version".into()]).await?;
     out.output
         .lines()
         .next()
         .filter(|_| out.success)
         .map(str::to_string)
-        .ok_or_else(|| "rclone sürümü okunamadı".into())
+        .ok_or_else(|| {
+            if en {
+                "Could not read rclone version".into()
+            } else {
+                "rclone sürümü okunamadı".into()
+            }
+        })
 }
 
 /// Returns the backend type of an existing rclone remote, if there is one with this name.
@@ -452,7 +540,9 @@ async fn ensure_host_key(host: &str, port: u16) -> Result<String, String> {
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .collect();
     if keys.is_empty() {
-        return Err("Sunucu anahtarı alınamadı. İnternet bağlantısını ve sunucu adresini kontrol et.".into());
+        return Err(
+            "Sunucu anahtarı alınamadı. İnternet bağlantısını ve sunucu adresini kontrol et.".into(),
+        );
     }
     let mut existing = std::fs::read(&path).unwrap_or_default();
     if !existing.is_empty() && !existing.ends_with(b"\n") {
@@ -472,12 +562,18 @@ async fn setup_remote(
     remote: RemoteConfig,
     password: Option<String>,
 ) -> Result<String, String> {
-    {
+    let en = {
         let engine = app.state::<Arc<Engine>>();
+        let en = engine.config().is_en();
         if engine.is_running() {
-            return Err("Eşitleme sürerken bağlantı ayarı değiştirilemez".into());
+            return Err(if en {
+                "Cannot change connection settings while sync is running".into()
+            } else {
+                "Eşitleme sürerken bağlantı ayarı değiştirilemez".into()
+            });
         }
-    }
+        en
+    };
     let mut remote = remote;
     remote.name = remote.name.trim().to_string();
     remote.host = remote.host.trim().to_string();
@@ -485,30 +581,52 @@ async fn setup_remote(
     remote.key_file = config::expand_home(remote.key_file.trim());
     let name = remote.name.clone();
     if name.is_empty() || remote.host.is_empty() || remote.user.is_empty() {
-        return Err("Bağlantı adı, sunucu ve kullanıcı adı zorunlu".into());
+        return Err(if en {
+            "Connection name, host, and username are required".into()
+        } else {
+            "Bağlantı adı, sunucu ve kullanıcı adı zorunlu".into()
+        });
     }
     if remote.port == 0 {
-        return Err("Port 1 ile 65535 arasında olmalı".into());
+        return Err(if en {
+            "Port must be between 1 and 65535".into()
+        } else {
+            "Port 1 ile 65535 arasında olmalı".into()
+        });
     }
     if remote.host.starts_with('-')
         || remote.host.contains(['\n', '\r', ' ', '='])
         || remote.user.contains(['\n', '\r'])
     {
-        return Err("Sunucu veya kullanıcı adı geçersiz karakter içeriyor".into());
+        return Err(if en {
+            "Host or username contains invalid characters".into()
+        } else {
+            "Sunucu veya kullanıcı adı geçersiz karakter içeriyor".into()
+        });
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err("Bağlantı adında sadece harf, rakam, - ve _ kullanılabilir".into());
+        return Err(if en {
+            "Connection name may only contain letters, digits, - and _".into()
+        } else {
+            "Bağlantı adında sadece harf, rakam, - ve _ kullanılabilir".into()
+        });
     }
     let password = password.unwrap_or_default();
     let use_password = remote.auth == "password";
     let exists = match remote_type(&app, &name).await? {
         Some(kind) if kind != "sftp" => {
-            return Err(format!(
-                "rclone'da \"{name}\" adında {kind} türünde başka bir bağlantı var. Farklı bir ad seç."
-            ));
+            return Err(if en {
+                format!(
+                    "rclone already has another {kind} remote named \"{name}\". Pick a different name."
+                )
+            } else {
+                format!(
+                    "rclone'da \"{name}\" adında {kind} türünde başka bir bağlantı var. Farklı bir ad seç."
+                )
+            });
         }
         found => found.is_some(),
     };
@@ -526,14 +644,35 @@ async fn setup_remote(
     if use_password {
         options.push("key_file=".into());
         if password.is_empty() && !exists {
-            return Err("Şifreyle giriş için şifre girilmeli".into());
+            return Err(if en {
+                "Password is required for password authentication".into()
+            } else {
+                "Şifreyle giriş için şifre girilmeli".into()
+            });
         }
     } else {
         if remote.key_file.is_empty() {
-            return Err("SSH anahtarıyla giriş için özel anahtar dosyası seçilmeli".into());
+            return Err(if en {
+                "Select a private key file for SSH key authentication".into()
+            } else {
+                "SSH anahtarıyla giriş için özel anahtar dosyası seçilmeli".into()
+            });
         }
-        if !Path::new(&remote.key_file).is_file() {
-            return Err(format!("Anahtar dosyası bulunamadı: {}", remote.key_file));
+        let key_path = Path::new(&remote.key_file);
+        if !key_path.is_file() {
+            return Err(if en {
+                format!("Key file not found: {}", remote.key_file)
+            } else {
+                format!("Anahtar dosyası bulunamadı: {}", remote.key_file)
+            });
+        }
+        // On Linux (e.g. CachyOS), OpenSSH/rclone rejects keys with open group/other permissions.
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(key_path) {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                config::restrict_file(key_path);
+            }
         }
         options.push(format!("key_file={}", remote.key_file));
         options.push("pass=".into());
@@ -549,7 +688,11 @@ async fn setup_remote(
             args.extend(["--non-interactive".into(), "--no-obscure".into()]);
             let out = sync::run_rclone_quiet(&app, &args).await?;
             if !out.success {
-                return Err("rclone bağlantısı oluşturulamadı".into());
+                return Err(if en {
+                    "Could not create rclone remote".into()
+                } else {
+                    "rclone bağlantısı oluşturulamadı".into()
+                });
             }
         }
         if use_password && !password.is_empty() {
@@ -570,12 +713,25 @@ async fn setup_remote(
         let lower = out.output.to_lowercase();
         let hint = if lower.contains("unable to authenticate") {
             if use_password {
-                "Şifre yanlış ya da Storage Box'ta SSH desteği kapalı."
+                if en {
+                    "Wrong password or SSH support is disabled on the Storage Box."
+                } else {
+                    "Şifre yanlış ya da Storage Box'ta SSH desteği kapalı."
+                }
+            } else if en {
+                "Key is not authorized on the Storage Box. Add your public key (.pub) under SSH keys in Hetzner panel."
             } else {
                 "Anahtar Storage Box'ta yetkili değil. Açık anahtarı (.pub) Hetzner panelindeki SSH keys bölümüne ekle."
             }
-        } else if lower.contains("knownhosts") || lower.contains("key mismatch") || lower.contains("host key") {
-            "Sunucu anahtarı known_hosts kaydıyla uyuşmuyor. Bağlantı güvenlik için durduruldu."
+        } else if lower.contains("knownhosts")
+            || lower.contains("key mismatch")
+            || lower.contains("host key")
+        {
+            if en {
+                "Server host key does not match known_hosts. Connection aborted for safety."
+            } else {
+                "Sunucu anahtarı known_hosts kaydıyla uyuşmuyor. Bağlantı güvenlik için durduruldu."
+            }
         } else {
             ""
         };
@@ -586,7 +742,11 @@ async fn setup_remote(
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or("");
-        return Err(format!("Bağlantı testi başarısız. {hint}\n{detail}"));
+        return Err(if en {
+            format!("Connection test failed. {hint}\n{detail}")
+        } else {
+            format!("Bağlantı testi başarısız. {hint}\n{detail}")
+        });
     }
 
     {
@@ -600,13 +760,30 @@ async fn setup_remote(
         .filter(|l| !l.contains("NOTICE:"))
         .collect::<Vec<_>>()
         .join("\n");
-    sync::log(&app, None, format!("\"{name}\" bağlantısı kaydedildi ve test edildi"));
-    let note = "Sunucu anahtarı known_hosts ile doğrulanıyor.";
-    Ok(if listing.trim().is_empty() {
-        format!("Bağlantı başarılı (klasör boş). {note}")
+    sync::log(
+        &app,
+        None,
+        if en {
+            format!("Connection \"{name}\" saved and verified")
+        } else {
+            format!("\"{name}\" bağlantısı kaydedildi ve test edildi")
+        },
+    );
+    if en {
+        let note = "Server key is verified via known_hosts.";
+        Ok(if listing.trim().is_empty() {
+            format!("Connection successful (folder is empty). {note}")
+        } else {
+            format!("Connection successful. {note}\nRoot folder contents:\n{listing}")
+        })
     } else {
-        format!("Bağlantı başarılı. {note}\nKök klasördekiler:\n{listing}")
-    })
+        let note = "Sunucu anahtarı known_hosts ile doğrulanıyor.";
+        Ok(if listing.trim().is_empty() {
+            format!("Bağlantı başarılı (klasör boş). {note}")
+        } else {
+            format!("Bağlantı başarılı. {note}\nKök klasördekiler:\n{listing}")
+        })
+    }
 }
 
 fn restore_rclone_config(path: &Path, backup: Option<&[u8]>) {
@@ -628,12 +805,52 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Pencereyi aç", true, None::<&str>)?;
-    let sync = MenuItem::with_id(app, "sync", "Şimdi eşitle", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "Duraklat / Devam et", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &sync, &pause, &quit])?;
+fn create_tray_menu(app: &AppHandle, en: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let show = MenuItem::with_id(
+        app,
+        "show",
+        if en { "Open window" } else { "Pencereyi aç" },
+        true,
+        None::<&str>,
+    )?;
+    let sync = MenuItem::with_id(
+        app,
+        "sync",
+        if en { "Sync now" } else { "Şimdi eşitle" },
+        true,
+        None::<&str>,
+    )?;
+    let pause = MenuItem::with_id(
+        app,
+        "pause",
+        if en {
+            "Pause / Resume"
+        } else {
+            "Duraklat / Devam et"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "quit",
+        if en { "Quit" } else { "Çıkış" },
+        true,
+        None::<&str>,
+    )?;
+    Menu::with_items(app, &[&show, &sync, &pause, &quit])
+}
+
+fn refresh_tray_menu(app: &AppHandle, en: bool) {
+    if let Some(tray) = app.tray_by_id("main")
+        && let Ok(menu) = create_tray_menu(app, en)
+    {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+fn build_tray(app: &tauri::App, en: bool) -> tauri::Result<()> {
+    let menu = create_tray_menu(app.handle(), en)?;
 
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("Storage Box Sync")
@@ -653,7 +870,16 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             "quit" => {
                 let engine = app.state::<Arc<Engine>>();
                 if engine.is_running() {
-                    sync::log(app, None, "Eşitleme sürüyor, bitmeden çıkılamaz");
+                    let en = engine.config().is_en();
+                    sync::log(
+                        app,
+                        None,
+                        if en {
+                            "Sync is in progress; stop it or wait before quitting"
+                        } else {
+                            "Eşitleme sürüyor, durdurmadan ya da bitmeden çıkılamaz"
+                        },
+                    );
                     show_main(app);
                 } else {
                     app.exit(0);
@@ -693,8 +919,9 @@ pub fn run() {
         ))
         .setup(|app| {
             let config = config::load(app.handle());
+            let en = config.is_en();
             app.manage(Arc::new(Engine::new(config)));
-            build_tray(app)?;
+            build_tray(app, en)?;
             if let Some(window) = app.get_webview_window("main") {
                 if std::env::args().any(|a| a == "--hidden") {
                     window.hide()?;
@@ -702,6 +929,7 @@ pub fn run() {
                     window.show()?;
                 }
             }
+            sync::start_log_flusher(app.handle().clone());
             sync::start_scheduler(app.handle().clone());
             watcher::start_watcher(app.handle().clone());
             Ok(())
@@ -718,11 +946,13 @@ pub fn run() {
             get_logs,
             clear_logs,
             save_settings,
+            save_language,
             add_pair,
             remove_pair,
             set_pair_enabled,
             set_paused,
             sync_now,
+            cancel_sync,
             confirm_deletes,
             init_pair,
             rclone_version,

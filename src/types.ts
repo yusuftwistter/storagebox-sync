@@ -7,6 +7,9 @@ export type PairState =
   | "needs_init"
   | "blocked";
 
+export type LanguageSetting = "auto" | "tr" | "en";
+export type ResolvedLang = "tr" | "en";
+
 export interface SyncPair {
   id: string;
   name: string;
@@ -32,12 +35,41 @@ export interface Config {
   watchChanges: boolean;
   rclonePath: string;
   remote: RemoteConfig;
+  language: LanguageSetting;
+  transfers: number;
+  extraExcludes: string[];
+}
+
+export interface ActiveTransfer {
+  name: string;
+  size: number;
+  bytes: number;
+  percentage: number;
+  speed: number;
+}
+
+export interface SyncProgress {
+  phase: "listing" | "transferring" | "finalizing" | string;
+  bytes: number;
+  totalBytes: number;
+  percentage: number | null;
+  transfers: number;
+  totalTransfers: number;
+  checks: number;
+  totalChecks: number;
+  listed: number;
+  speed: number;
+  etaSeconds: number | null;
+  errors: number;
+  elapsedSeconds: number;
+  activeFiles: ActiveTransfer[];
 }
 
 export interface PairStatus {
   state: PairState;
   lastSync: string | null;
   message: string | null;
+  progress: SyncProgress | null;
 }
 
 export interface Snapshot {

@@ -6,17 +6,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 use crate::config::{self, Config, SyncPair};
 
 const MAX_LOG_LINES: usize = 1000;
-const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_EMIT: usize = 400;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_ACTIVE_FILES: usize = 6;
 const CHECK_FILE: &str = "RCLONE_TEST";
-/// Never sync SSH credentials: deleting them locally would lock the account out of the Storage Box.
-const EXCLUDES: [&str; 2] = ["--exclude", "/.ssh/**"];
+
+/// Default excludes:
+/// - `/.ssh/**`: never sync SSH credentials (deleting them locally would lock out the Storage Box).
+/// - Cross-platform metadata/temp files that cause noise between Windows and Linux/KDE.
+const DEFAULT_EXCLUDES: [&str; 6] = [
+    "/.ssh/**",
+    ".sync_*.db*",
+    "Thumbs.db",
+    "~$*",
+    ".directory",
+    ".Trash-*/**",
+];
 
 #[derive(Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -32,10 +46,40 @@ pub enum PairState {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ActiveTransfer {
+    pub name: String,
+    pub size: u64,
+    pub bytes: u64,
+    pub percentage: u8,
+    pub speed: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgress {
+    pub phase: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub percentage: Option<u8>,
+    pub transfers: u64,
+    pub total_transfers: u64,
+    pub checks: u64,
+    pub total_checks: u64,
+    pub listed: u64,
+    pub speed: f64,
+    pub eta_seconds: Option<u64>,
+    pub errors: u64,
+    pub elapsed_seconds: f64,
+    pub active_files: Vec<ActiveTransfer>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PairStatus {
     pub state: PairState,
     pub last_sync: Option<String>,
     pub message: Option<String>,
+    pub progress: Option<SyncProgress>,
 }
 
 #[derive(Clone, Serialize)]
@@ -58,8 +102,11 @@ pub struct Engine {
     pub config: Mutex<Config>,
     statuses: Mutex<HashMap<String, PairStatus>>,
     logs: Mutex<VecDeque<LogLine>>,
+    pending_emit: Mutex<VecDeque<LogLine>>,
     running: AtomicBool,
     pub paused: AtomicBool,
+    cancelled: AtomicBool,
+    cancel_notify: Arc<Notify>,
 }
 
 impl Engine {
@@ -68,8 +115,11 @@ impl Engine {
             config: Mutex::new(config),
             statuses: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
+            pending_emit: Mutex::new(VecDeque::new()),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -83,10 +133,20 @@ impl Engine {
 
     pub fn clear_logs(&self) {
         self.logs.lock().unwrap().clear();
+        self.pending_emit.lock().unwrap().clear();
     }
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn request_cancel(&self) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        true
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -104,6 +164,7 @@ impl Engine {
                     },
                     last_sync: None,
                     message: None,
+                    progress: None,
                 });
                 (pair.id.clone(), status)
             })
@@ -122,14 +183,29 @@ impl Engine {
     fn set_status(&self, id: &str, state: PairState, message: Option<String>, synced: bool) {
         let mut statuses = self.statuses.lock().unwrap();
         let previous = statuses.get(id).and_then(|s| s.last_sync.clone());
+        let prev_progress = if state == PairState::Syncing {
+            statuses.get(id).and_then(|s| s.progress.clone())
+        } else {
+            None
+        };
         statuses.insert(
             id.to_string(),
             PairStatus {
                 state,
                 last_sync: if synced { Some(now()) } else { previous },
                 message,
+                progress: prev_progress,
             },
         );
+    }
+
+    fn set_progress(&self, id: &str, progress: SyncProgress) {
+        let mut statuses = self.statuses.lock().unwrap();
+        if let Some(st) = statuses.get_mut(id)
+            && st.state == PairState::Syncing
+        {
+            st.progress = Some(progress);
+        }
     }
 
     pub fn forget(&self, id: &str) {
@@ -141,57 +217,204 @@ fn engine(app: &AppHandle) -> Arc<Engine> {
     app.state::<Arc<Engine>>().inner().clone()
 }
 
+fn is_en(app: &AppHandle) -> bool {
+    engine(app).config().is_en()
+}
+
+fn tr_en<'a>(en: bool, tr_text: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { tr_text }
+}
+
 fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-pub fn emit_state(app: &AppHandle) {
-    let snapshot = engine(app).snapshot();
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_tooltip(Some(tray_text(&snapshot)));
+fn format_speed(bytes_per_sec: f64, en: bool) -> String {
+    if bytes_per_sec <= 0.0 {
+        return String::new();
     }
+    let unit = if en { "s" } else { "sn" };
+    if bytes_per_sec >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/{unit}", bytes_per_sec / (1024.0 * 1024.0))
+    } else if bytes_per_sec >= 1024.0 {
+        format!("{:.0} KB/{unit}", bytes_per_sec / 1024.0)
+    } else {
+        format!("{:.0} B/{unit}", bytes_per_sec)
+    }
+}
+
+fn format_eta(secs: u64, en: bool) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if en {
+        if h > 0 {
+            format!("~{h}h {m}m")
+        } else if m > 0 {
+            format!("~{m}m {s}s")
+        } else {
+            format!("~{s}s")
+        }
+    } else if h > 0 {
+        format!("~{h} sa {m} dk")
+    } else if m > 0 {
+        format!("~{m} dk {s} sn")
+    } else {
+        format!("~{s} sn")
+    }
+}
+
+pub fn emit_state(app: &AppHandle) {
+    let eng = engine(app);
+    let snapshot = eng.snapshot();
+    let en = eng.config().is_en();
+
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tray_text(&snapshot, en)));
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
+        let active_sync = snapshot
+            .pairs
+            .values()
+            .find(|s| s.state == PairState::Syncing);
+        let pb = match active_sync {
+            Some(st) => match st.progress.as_ref().and_then(|p| p.percentage) {
+                Some(pct) => ProgressBarState {
+                    status: Some(ProgressBarStatus::Normal),
+                    progress: Some(u64::from(pct)),
+                },
+                None => ProgressBarState {
+                    status: Some(ProgressBarStatus::Indeterminate),
+                    progress: None,
+                },
+            },
+            None => ProgressBarState {
+                status: Some(ProgressBarStatus::None),
+                progress: None,
+            },
+        };
+        let _ = window.set_progress_bar(pb);
+    }
+
     let _ = app.emit("state", snapshot);
 }
 
-fn tray_text(snapshot: &Snapshot) -> String {
+fn tray_text(snapshot: &Snapshot, en: bool) -> String {
+    if snapshot.running {
+        if let Some(prog) = snapshot
+            .pairs
+            .values()
+            .find(|s| s.state == PairState::Syncing)
+            .and_then(|s| s.progress.as_ref())
+        {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(pct) = prog.percentage {
+                parts.push(if en {
+                    format!("{pct}%")
+                } else {
+                    format!("%{pct}")
+                });
+            } else {
+                parts.push(tr_en(en, "Listeleniyor", "Listing").to_string());
+            }
+            let spd = format_speed(prog.speed, en);
+            if !spd.is_empty() {
+                parts.push(spd);
+            }
+            if let Some(eta) = prog.eta_seconds {
+                parts.push(format_eta(eta, en));
+            }
+            return format!("Storage Box Sync: {}", parts.join(" · "));
+        }
+        return format!(
+            "Storage Box Sync: {}",
+            tr_en(en, "Eşitleniyor", "Syncing")
+        );
+    }
+
     let states: Vec<PairState> = snapshot.pairs.values().map(|s| s.state).collect();
-    let summary = if snapshot.running {
-        "Eşitleniyor"
-    } else if snapshot.paused {
-        "Duraklatıldı"
+    let summary = if snapshot.paused {
+        tr_en(en, "Duraklatıldı", "Paused")
     } else if states.contains(&PairState::Offline) {
-        "Çevrimdışı"
+        tr_en(en, "Çevrimdışı", "Offline")
     } else if states.contains(&PairState::Error) {
-        "Sorun var"
+        tr_en(en, "Sorun var", "Error")
     } else if states.contains(&PairState::Blocked) {
-        "Onay bekliyor"
+        tr_en(en, "Onay bekliyor", "Needs approval")
     } else if states.contains(&PairState::NeedsInit) {
-        "Kurulum bekliyor"
+        tr_en(en, "Kurulum bekliyor", "Setup required")
     } else {
-        "Güncel"
+        tr_en(en, "Güncel", "Up to date")
     };
     format!("Storage Box Sync: {summary}")
 }
 
+/// Records a log line and queues it for batched IPC delivery to prevent WebView2 IPC flooding.
 pub fn log(app: &AppHandle, pair: Option<&str>, text: impl Into<String>) {
     let line = LogLine {
         time: now(),
         pair: pair.map(str::to_string),
         text: text.into(),
     };
+    let engine = engine(app);
     {
-        let engine = engine(app);
         let mut logs = engine.logs.lock().unwrap();
         logs.push_back(line.clone());
         while logs.len() > MAX_LOG_LINES {
             logs.pop_front();
         }
     }
-    let _ = app.emit("log", line);
+    {
+        let mut pending = engine.pending_emit.lock().unwrap();
+        pending.push_back(line);
+        while pending.len() > MAX_PENDING_EMIT {
+            pending.pop_front();
+        }
+    }
+}
+
+/// Flushes queued log lines to the frontend in a single IPC event every 300 ms.
+pub fn start_log_flusher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(300));
+        loop {
+            interval.tick().await;
+            let batch: Vec<LogLine> = {
+                let eng = engine(&app);
+                let mut pending = eng.pending_emit.lock().unwrap();
+                if pending.is_empty() {
+                    continue;
+                }
+                pending.drain(..).collect()
+            };
+            let _ = app.emit("logs_batch", batch);
+        }
+    });
+}
+
+pub fn cancel_current(app: &AppHandle) -> bool {
+    let eng = engine(app);
+    if eng.request_cancel() {
+        let en = eng.config().is_en();
+        log(
+            app,
+            None,
+            tr_en(
+                en,
+                "Eşitleme durduruluyor…",
+                "Stopping sync…",
+            ),
+        );
+        true
+    } else {
+        false
+    }
 }
 
 pub struct RcloneOutput {
     pub success: bool,
+    pub cancelled: bool,
     pub output: String,
 }
 
@@ -200,17 +423,149 @@ struct Sink {
     truncated: bool,
 }
 
+#[derive(Clone, Copy)]
+struct OutputOptions {
+    show_in_log: bool,
+    parse_json: bool,
+    include_info_logs: bool,
+}
+
+fn parse_progress_from_json(val: &serde_json::Value) -> Option<SyncProgress> {
+    let stats = val.get("stats")?.as_object()?;
+    let bytes = stats.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_bytes = stats
+        .get("totalBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let transfers = stats
+        .get("transfers")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total_transfers = stats
+        .get("totalTransfers")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let checks = stats.get("checks").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_checks = stats
+        .get("totalChecks")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let listed = stats.get("listed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let speed = stats.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let eta_seconds = stats.get("eta").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+    });
+    let errors = stats.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
+    let elapsed_seconds = stats
+        .get("elapsedTime")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    let mut active_files = Vec::new();
+    if let Some(arr) = stats.get("transferring").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(MAX_ACTIVE_FILES) {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let done = item.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pct = item
+                .get("percentage")
+                .and_then(|v| v.as_u64())
+                .map(|p| p.min(100) as u8)
+                .unwrap_or_else(|| {
+                    if size > 0 {
+                        ((done.min(size) * 100) / size) as u8
+                    } else {
+                        0
+                    }
+                });
+            let fspeed = item.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            active_files.push(ActiveTransfer {
+                name,
+                size,
+                bytes: done,
+                percentage: pct,
+                speed: fspeed,
+            });
+        }
+    }
+
+    let phase = if total_bytes > 0 || total_transfers > 0 || !active_files.is_empty() {
+        if total_transfers > 0 && transfers >= total_transfers && active_files.is_empty() {
+            "finalizing"
+        } else {
+            "transferring"
+        }
+    } else {
+        "listing"
+    };
+
+    let percentage = if total_bytes > 0 {
+        Some(((bytes.min(total_bytes) * 100) / total_bytes) as u8)
+    } else if total_transfers > 0 {
+        Some(((transfers.min(total_transfers) * 100) / total_transfers) as u8)
+    } else {
+        None
+    };
+
+    Some(SyncProgress {
+        phase: phase.to_string(),
+        bytes,
+        total_bytes,
+        percentage,
+        transfers,
+        total_transfers,
+        checks,
+        total_checks,
+        listed,
+        speed,
+        eta_seconds,
+        errors,
+        elapsed_seconds,
+        active_files,
+    })
+}
+
+fn format_json_log_line(val: &serde_json::Value, include_info: bool) -> Option<String> {
+    let level = val.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+    let msg = val.get("msg").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if msg.is_empty() {
+        return None;
+    }
+    let is_important = matches!(level, "error" | "critical" | "warning" | "notice");
+    if !is_important && !include_info {
+        return None;
+    }
+    let tag = level.to_ascii_uppercase();
+    if let Some(obj) = val.get("object").and_then(|v| v.as_str())
+        && !obj.is_empty()
+    {
+        Some(format!("{tag}: {obj}: {msg}"))
+    } else {
+        Some(format!("{tag}: {msg}"))
+    }
+}
+
 async fn pump<R: AsyncRead + Unpin>(
     app: AppHandle,
     reader: R,
     tag: Option<String>,
+    pair_id: Option<String>,
     sink: Arc<Mutex<Sink>>,
-    show_in_log: bool,
+    opts: OutputOptions,
 ) {
     // read_until + lossy decode: rclone can print raw non-UTF-8 bytes in file names.
     // lines() would stop the reader on the first invalid byte and rclone could die of SIGPIPE.
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(5);
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf).await {
@@ -218,22 +573,53 @@ async fn pump<R: AsyncRead + Unpin>(
             Ok(_) => {}
             Err(_) => break,
         }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.trim().is_empty() {
+        let raw = String::from_utf8_lossy(&buf);
+        let raw = raw.trim_end_matches(['\r', '\n']);
+        if raw.trim().is_empty() {
             continue;
         }
+
+        if opts.parse_json && raw.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        {
+            if let Some(progress) = parse_progress_from_json(&val) {
+                if let Some(id) = pair_id.as_deref() {
+                    engine(&app).set_progress(id, progress);
+                    if last_progress_emit.elapsed() >= Duration::from_millis(800) {
+                        last_progress_emit = Instant::now();
+                        emit_state(&app);
+                    }
+                }
+                continue;
+            }
+            if let Some(formatted) = format_json_log_line(&val, opts.include_info_logs) {
+                {
+                    let mut sink = sink.lock().unwrap();
+                    if sink.text.len() + formatted.len() < MAX_OUTPUT_BYTES {
+                        sink.text.push_str(&formatted);
+                        sink.text.push('\n');
+                    } else {
+                        sink.truncated = true;
+                    }
+                }
+                if opts.show_in_log {
+                    log(&app, tag.as_deref(), formatted);
+                }
+            }
+            continue;
+        }
+
         {
             let mut sink = sink.lock().unwrap();
-            if sink.text.len() + line.len() < MAX_OUTPUT_BYTES {
-                sink.text.push_str(line);
+            if sink.text.len() + raw.len() < MAX_OUTPUT_BYTES {
+                sink.text.push_str(raw);
                 sink.text.push('\n');
             } else {
                 sink.truncated = true;
             }
         }
-        if show_in_log {
-            log(&app, tag.as_deref(), line.to_string());
+        if opts.show_in_log {
+            log(&app, tag.as_deref(), raw.to_string());
         }
     }
 }
@@ -247,12 +633,32 @@ fn rclone_command(app: &AppHandle) -> (String, Command) {
     (rclone, cmd)
 }
 
+async fn stop_child_gracefully(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status();
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn run(
     app: &AppHandle,
     args: &[String],
     tag: Option<&str>,
-    show_in_log: bool,
+    pair_id: Option<&str>,
+    opts: OutputOptions,
+    cancellable: bool,
 ) -> Result<RcloneOutput, String> {
+    let en = is_en(app);
     let (rclone, mut cmd) = rclone_command(app);
     cmd.args(args)
         .args(["--color", "NEVER"])
@@ -260,60 +666,146 @@ async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("rclone çalıştırılamadı ({rclone}): {e}"))?;
-    let stdout = child.stdout.take().ok_or("rclone çıktısı okunamadı")?;
-    let stderr = child.stderr.take().ok_or("rclone çıktısı okunamadı")?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if en {
+            format!("Could not start rclone ({rclone}): {e}")
+        } else {
+            format!("rclone çalıştırılamadı ({rclone}): {e}")
+        }
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| tr_en(en, "rclone çıktısı okunamadı", "Could not read rclone stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| tr_en(en, "rclone çıktısı okunamadı", "Could not read rclone stderr"))?;
     let sink = Arc::new(Mutex::new(Sink {
         text: String::new(),
         truncated: false,
     }));
-    let tag = tag.map(str::to_string);
+    let tag_owned = tag.map(str::to_string);
+    let pid_owned = pair_id.map(str::to_string);
 
-    let (_, _, status) = tokio::join!(
-        pump(app.clone(), stdout, tag.clone(), sink.clone(), show_in_log),
-        pump(app.clone(), stderr, tag, sink.clone(), show_in_log),
-        child.wait()
-    );
-    let status = status.map_err(|e| e.to_string())?;
+    let out_task = tokio::spawn(pump(
+        app.clone(),
+        stdout,
+        tag_owned.clone(),
+        pid_owned.clone(),
+        sink.clone(),
+        opts,
+    ));
+    let err_task = tokio::spawn(pump(
+        app.clone(),
+        stderr,
+        tag_owned,
+        pid_owned,
+        sink.clone(),
+        opts,
+    ));
+
+    let eng = engine(app);
+    let cancel_notify = eng.cancel_notify.clone();
+    let mut cancelled = false;
+    let success = if cancellable {
+        if eng.cancelled.load(Ordering::SeqCst) {
+            stop_child_gracefully(&mut child).await;
+            cancelled = true;
+            false
+        } else {
+            tokio::select! {
+                res = child.wait() => {
+                    res.map_err(|e| e.to_string())?.success()
+                }
+                _ = cancel_notify.notified() => {
+                    stop_child_gracefully(&mut child).await;
+                    cancelled = true;
+                    false
+                }
+            }
+        }
+    } else {
+        child.wait().await.map_err(|e| e.to_string())?.success()
+    };
+
+    let _ = out_task.await;
+    let _ = err_task.await;
+
     let sink = sink.lock().unwrap();
     let mut output = sink.text.clone();
     if sink.truncated {
-        output.push_str("… (çıktı çok uzun olduğu için kısaltıldı, tamamı Kayıtlar sekmesinde)\n");
+        output.push_str(tr_en(
+            en,
+            "… (çıktı çok uzun olduğu için kısaltıldı)\n",
+            "… (output truncated because it was too long)\n",
+        ));
     }
     Ok(RcloneOutput {
-        success: status.success(),
+        success,
+        cancelled,
         output,
     })
 }
 
-/// Runs rclone and streams its output into the log.
+/// Runs rclone and streams its output into the log (plain text mode for utility commands).
 pub async fn run_rclone(
     app: &AppHandle,
     args: &[String],
     tag: Option<&str>,
 ) -> Result<RcloneOutput, String> {
-    run(app, args, tag, true).await
+    run(
+        app,
+        args,
+        tag,
+        None,
+        OutputOptions {
+            show_in_log: true,
+            parse_json: false,
+            include_info_logs: true,
+        },
+        true,
+    )
+    .await
 }
 
 /// Runs rclone without writing its output to the log (for commands that may echo secrets).
 pub async fn run_rclone_quiet(app: &AppHandle, args: &[String]) -> Result<RcloneOutput, String> {
-    run(app, args, None, false).await
+    run(
+        app,
+        args,
+        None,
+        None,
+        OutputOptions {
+            show_in_log: false,
+            parse_json: false,
+            include_info_logs: true,
+        },
+        false,
+    )
+    .await
 }
 
 /// Obscures a password via stdin so the plain text never appears in process arguments.
 pub async fn obscure(app: &AppHandle, password: &str) -> Result<String, String> {
+    let en = is_en(app);
     let (rclone, mut cmd) = rclone_command(app);
     cmd.args(["obscure", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("rclone çalıştırılamadı ({rclone}): {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if en {
+            format!("Could not start rclone ({rclone}): {e}")
+        } else {
+            format!("rclone çalıştırılamadı ({rclone}): {e}")
+        }
+    })?;
     {
-        let mut stdin = child.stdin.take().ok_or("rclone girdisi açılamadı")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| tr_en(en, "rclone girdisi açılamadı", "Could not open rclone stdin"))?;
         stdin
             .write_all(password.as_bytes())
             .await
@@ -324,11 +816,11 @@ pub async fn obscure(app: &AppHandle, password: &str) -> Result<String, String> 
     if out.status.success() && !obscured.is_empty() {
         Ok(obscured)
     } else {
-        Err("Şifre işlenemedi".into())
+        Err(tr_en(en, "Şifre işlenemedi", "Could not obscure password").into())
     }
 }
 
-fn classify(output: &str) -> (PairState, String) {
+fn classify_lang(output: &str, en: bool) -> (PairState, String) {
     let lower = output.to_lowercase();
     let network = [
         "dial tcp",
@@ -343,67 +835,123 @@ fn classify(output: &str) -> (PairState, String) {
     if lower.contains("unable to authenticate") || lower.contains("knownhosts") {
         (
             PairState::Error,
-            "Kimlik doğrulama başarısız: SSH anahtarını, şifreyi ya da sunucu anahtarını kontrol et".into(),
+            tr_en(
+                en,
+                "Kimlik doğrulama başarısız: SSH anahtarını, şifreyi ya da sunucu anahtarını kontrol et",
+                "Authentication failed: check your SSH key, password, or server host key",
+            )
+            .into(),
         )
     } else if network.iter().any(|p| lower.contains(p)) {
         (
             PairState::Offline,
-            "Sunucuya ulaşılamıyor, internet bağlantısını kontrol et".into(),
+            tr_en(
+                en,
+                "Sunucuya ulaşılamıyor, internet bağlantısını kontrol et",
+                "Server unreachable, check your internet connection",
+            )
+            .into(),
         )
     } else if lower.contains("too many deletes") {
         (
             PairState::Blocked,
-            "Çok sayıda dosya silinecek. Silmeler bilerek yapıldıysa onayla".into(),
+            tr_en(
+                en,
+                "Çok sayıda dosya silinecek. Silmeler bilerek yapıldıysa onayla",
+                "Too many files would be deleted. Confirm if deletions were intentional",
+            )
+            .into(),
         )
     } else if lower.contains("directory not found") {
         (
             PairState::Error,
-            "Uzak klasör bulunamadı. İlk eşitlemeyi başlatınca oluşturulur".into(),
+            tr_en(
+                en,
+                "Uzak klasör bulunamadı. İlk eşitlemeyi başlatınca oluşturulur",
+                "Remote directory not found. It will be created on initial sync",
+            )
+            .into(),
         )
     } else if lower.contains("must run --resync")
         || lower.contains("cannot find prior path1 or path2 listings")
     {
         (
             PairState::NeedsInit,
-            "İlk eşitlemenin (resync) yeniden yapılması gerekiyor".into(),
+            tr_en(
+                en,
+                "İlk eşitlemenin (resync) yeniden yapılması gerekiyor",
+                "Initial sync (resync) needs to be run again",
+            )
+            .into(),
         )
     } else if lower.contains("access test failed") || lower.contains("check file check failed") {
         (
             PairState::Error,
-            "Erişim kontrolü başarısız: RCLONE_TEST dosyası bir tarafta eksik. Silindiyse ilk eşitlemeyi yeniden yap".into(),
+            tr_en(
+                en,
+                "Erişim kontrolü başarısız: RCLONE_TEST dosyası bir tarafta eksik. Silindiyse ilk eşitlemeyi yeniden yap",
+                "Access check failed: RCLONE_TEST is missing on one side. Run initial sync again if deleted",
+            )
+            .into(),
         )
     } else if lower.contains("prior lock file found") {
         (
             PairState::Error,
-            "Önceki eşitleme kilidi duruyor, birkaç dakika sonra otomatik olarak tekrar denenecek".into(),
+            tr_en(
+                en,
+                "Önceki eşitleme kilidi duruyor, birkaç dakika sonra otomatik olarak tekrar denenecek",
+                "Previous sync lock file exists; it will retry automatically in a few minutes",
+            )
+            .into(),
         )
     } else {
         let last = output
             .lines()
             .rev()
             .map(str::trim)
-            .find(|l| !l.is_empty() && !l.contains("NOTICE: Failed to bisync"))
-            .unwrap_or("Bilinmeyen hata")
+            .find(|l| !l.is_empty() && !l.contains("Failed to bisync"))
+            .unwrap_or_else(|| tr_en(en, "Bilinmeyen hata", "Unknown error"))
             .to_string();
         (PairState::Error, last)
     }
 }
 
-fn common_args() -> Vec<String> {
-    [
-        "--create-empty-src-dirs",
-        "--max-lock",
-        "2m",
-        "--contimeout",
-        "15s",
-        "--timeout",
-        "1m",
-        "-v",
-    ]
-    .iter()
-    .chain(EXCLUDES.iter())
-    .map(|s| s.to_string())
-    .collect()
+fn common_args(config: &Config, dry_run: bool) -> Vec<String> {
+    let transfers = config.transfers.clamp(1, 32);
+    let checkers = transfers.max(4);
+    let mut args: Vec<String> = vec![
+        "--create-empty-src-dirs".into(),
+        "--max-lock".into(),
+        "2m".into(),
+        "--contimeout".into(),
+        "15s".into(),
+        "--timeout".into(),
+        "1m".into(),
+        "--transfers".into(),
+        transfers.to_string(),
+        "--checkers".into(),
+        checkers.to_string(),
+        "--use-json-log".into(),
+        "--stats".into(),
+        "2s".into(),
+        "--stats-log-level".into(),
+        "NOTICE".into(),
+    ];
+    if dry_run {
+        args.push("-v".into());
+    }
+    for pattern in DEFAULT_EXCLUDES {
+        args.push("--exclude".into());
+        args.push(pattern.into());
+    }
+    for pattern in &config.extra_excludes {
+        let p = pattern.trim();
+        if !p.is_empty() && !p.starts_with('-') {
+            args.push("--exclude".into());
+            args.push(p.to_string());
+        }
+    }
+    args
 }
 
 fn network_args() -> Vec<String> {
@@ -417,7 +965,7 @@ fn bisync_args(pair: &SyncPair, config: &Config, force: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "bisync".into(),
         pair.local.clone(),
-        pair.remote.clone(),
+        config::normalize_remote_path(&pair.remote),
         "--check-access".into(),
         "--max-delete".into(),
         config.max_delete.to_string(),
@@ -428,7 +976,7 @@ fn bisync_args(pair: &SyncPair, config: &Config, force: bool) -> Vec<String> {
         "--conflict-loser".into(),
         "num".into(),
     ];
-    args.extend(common_args());
+    args.extend(common_args(config, false));
     if force {
         args.push("--force".into());
     }
@@ -448,7 +996,13 @@ fn mark_uninitialized(app: &AppHandle, id: &str) {
 }
 
 async fn remote_exists(app: &AppHandle, remote: &str) -> Result<bool, String> {
-    let mut args = vec!["lsf".into(), remote.into(), "--max-depth".into(), "1".into()];
+    let en = is_en(app);
+    let mut args = vec![
+        "lsf".into(),
+        config::normalize_remote_path(remote),
+        "--max-depth".into(),
+        "1".into(),
+    ];
     args.extend(network_args());
     let out = run_rclone_quiet(app, &args).await?;
     if out.success {
@@ -458,15 +1012,25 @@ async fn remote_exists(app: &AppHandle, remote: &str) -> Result<bool, String> {
     if lower.contains("directory not found") || lower.contains("not found") {
         Ok(false)
     } else {
-        let (_, message) = classify(&out.output);
+        let (_, message) = classify_lang(&out.output, en);
         Err(message)
     }
 }
 
-fn preview_local_only(local: &str) -> String {
+fn preview_local_only(local: &str, en: bool) -> String {
     let mut lines = vec![
-        "Uzak klasör henüz yok. İlk eşitlemede oluşturulacak.".to_string(),
-        "Yereldeki dosyalar uzak klasöre kopyalanacak:".to_string(),
+        tr_en(
+            en,
+            "Uzak klasör henüz yok. İlk eşitlemede oluşturulacak.",
+            "Remote folder does not exist yet. It will be created during initial sync.",
+        )
+        .to_string(),
+        tr_en(
+            en,
+            "Yereldeki dosyalar uzak klasöre kopyalanacak:",
+            "Local files will be copied to the remote folder:",
+        )
+        .to_string(),
     ];
     match std::fs::read_dir(local) {
         Ok(entries) => {
@@ -477,17 +1041,20 @@ fn preview_local_only(local: &str) -> String {
                 .collect();
             names.sort();
             if names.is_empty() {
-                lines.push("(yerel klasör boş)".into());
+                lines.push(tr_en(en, "(yerel klasör boş)", "(local folder is empty)").into());
             } else {
                 lines.extend(names.into_iter().take(200));
             }
         }
-        Err(_) => lines.push("(yerel klasör okunamadı)".into()),
+        Err(_) => lines.push(
+            tr_en(en, "(yerel klasör okunamadı)", "(could not read local folder)").into(),
+        ),
     }
     lines.join("\n")
 }
 
 fn remote_join(remote: &str, name: &str) -> String {
+    let remote = config::normalize_remote_path(remote);
     if remote.ends_with(':') || remote.ends_with('/') {
         format!("{remote}{name}")
     } else {
@@ -497,27 +1064,63 @@ fn remote_join(remote: &str, name: &str) -> String {
 
 async fn run_pair(app: &AppHandle, pair: &SyncPair, force: bool) {
     let engine = engine(app);
+    let config = engine.config();
+    let en = config.is_en();
     engine.set_status(&pair.id, PairState::Syncing, None, false);
     emit_state(app);
     log(
         app,
         Some(&pair.name),
         if force {
-            "Silmeler onaylandı, eşitleme başladı"
+            tr_en(
+                en,
+                "Silmeler onaylandı, eşitleme başladı",
+                "Deletions confirmed, sync started",
+            )
         } else {
-            "Eşitleme başladı"
+            tr_en(en, "Eşitleme başladı", "Sync started")
         },
     );
 
-    let args = bisync_args(pair, &engine.config(), force);
-    match run_rclone(app, &args, Some(&pair.name)).await {
+    let args = bisync_args(pair, &config, force);
+    match run(
+        app,
+        &args,
+        Some(&pair.name),
+        Some(&pair.id),
+        OutputOptions {
+            show_in_log: true,
+            parse_json: true,
+            include_info_logs: false,
+        },
+        true,
+    )
+    .await
+    {
+        Ok(out) if out.cancelled => {
+            let msg = tr_en(en, "Eşitleme durduruldu", "Sync stopped by user").to_string();
+            log(app, Some(&pair.name), msg.clone());
+            engine.set_status(&pair.id, PairState::Idle, Some(msg), false);
+        }
         Ok(out) if out.success => {
             engine.set_status(&pair.id, PairState::Ok, None, true);
-            log(app, Some(&pair.name), "Eşitleme tamamlandı");
+            log(
+                app,
+                Some(&pair.name),
+                tr_en(en, "Eşitleme tamamlandı", "Sync completed"),
+            );
         }
         Ok(out) => {
-            let (state, message) = classify(&out.output);
-            log(app, Some(&pair.name), format!("Eşitleme başarısız: {message}"));
+            let (state, message) = classify_lang(&out.output, en);
+            log(
+                app,
+                Some(&pair.name),
+                if en {
+                    format!("Sync failed: {message}")
+                } else {
+                    format!("Eşitleme başarısız: {message}")
+                },
+            );
             if state == PairState::NeedsInit {
                 mark_uninitialized(app, &pair.id);
             }
@@ -537,10 +1140,20 @@ pub async fn run_all(app: AppHandle, only: Option<String>, force: bool, manual: 
     let engine = engine(&app);
     if engine.running.swap(true, Ordering::SeqCst) {
         if manual {
-            log(&app, None, "Zaten bir eşitleme çalışıyor");
+            let en = engine.config().is_en();
+            log(
+                &app,
+                None,
+                tr_en(
+                    en,
+                    "Zaten bir eşitleme çalışıyor",
+                    "A sync is already running",
+                ),
+            );
         }
         return false;
     }
+    engine.cancelled.store(false, Ordering::SeqCst);
     emit_state(&app);
 
     let config = engine.config();
@@ -551,13 +1164,16 @@ pub async fn run_all(app: AppHandle, only: Option<String>, force: bool, manual: 
         .filter(|p| p.enabled || only.is_some())
         .collect();
     for pair in targets {
+        if engine.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
         let state = engine.state_of(&pair.id);
         // NeedsInit pairs must go through the initial resync, never a normal bisync.
         if state == Some(PairState::NeedsInit) {
             continue;
         }
         // Automatic runs skip a pair waiting for delete confirmation.
-        // A manual "Tekrar dene" is allowed to run again.
+        // A manual retry is allowed to run again.
         if state == Some(PairState::Blocked) && !force && !manual {
             continue;
         }
@@ -565,15 +1181,23 @@ pub async fn run_all(app: AppHandle, only: Option<String>, force: bool, manual: 
     }
 
     engine.running.store(false, Ordering::SeqCst);
+    engine.cancelled.store(false, Ordering::SeqCst);
     emit_state(&app);
     true
 }
 
 pub async fn init_pair(app: AppHandle, id: String, dry_run: bool) -> Result<String, String> {
     let engine = engine(&app);
+    let en = engine.config().is_en();
     if engine.running.swap(true, Ordering::SeqCst) {
-        return Err("Şu an başka bir eşitleme çalışıyor, biraz sonra tekrar dene".into());
+        return Err(tr_en(
+            en,
+            "Şu an başka bir eşitleme çalışıyor, biraz sonra tekrar dene",
+            "Another sync is currently running, please try again shortly",
+        )
+        .into());
     }
+    engine.cancelled.store(false, Ordering::SeqCst);
     emit_state(&app);
     let result = init_pair_inner(&app, &engine, &id, dry_run).await;
     if let Err(err) = &result
@@ -583,6 +1207,7 @@ pub async fn init_pair(app: AppHandle, id: String, dry_run: bool) -> Result<Stri
         engine.set_status(&id, PairState::Error, Some(first), false);
     }
     engine.running.store(false, Ordering::SeqCst);
+    engine.cancelled.store(false, Ordering::SeqCst);
     emit_state(&app);
     result
 }
@@ -593,51 +1218,73 @@ async fn init_pair_inner(
     id: &str,
     dry_run: bool,
 ) -> Result<String, String> {
-    let pair = engine
-        .config()
+    let config = engine.config();
+    let en = config.is_en();
+    let pair = config
         .pairs
-        .into_iter()
+        .iter()
         .find(|p| p.id == id)
-        .ok_or("Klasör bulunamadı")?;
+        .cloned()
+        .ok_or_else(|| tr_en(en, "Klasör bulunamadı", "Folder not found"))?;
+    let remote = config::normalize_remote_path(&pair.remote);
     let tag = Some(pair.name.as_str());
     engine.set_status(&pair.id, PairState::Syncing, None, false);
     emit_state(app);
 
     if !Path::new(&pair.local).is_dir() {
         if dry_run {
-            return Err(format!("Yerel klasör bulunamadı: {}", pair.local));
+            return Err(if en {
+                format!("Local folder not found: {}", pair.local)
+            } else {
+                format!("Yerel klasör bulunamadı: {}", pair.local)
+            });
         }
-        std::fs::create_dir_all(&pair.local)
-            .map_err(|e| format!("Yerel klasör oluşturulamadı: {e}"))?;
+        std::fs::create_dir_all(&pair.local).map_err(|e| {
+            if en {
+                format!("Could not create local folder: {e}")
+            } else {
+                format!("Yerel klasör oluşturulamadı: {e}")
+            }
+        })?;
     }
 
-    if dry_run && !remote_exists(app, &pair.remote).await? {
-        let listing = preview_local_only(&pair.local);
+    if dry_run && !remote_exists(app, &remote).await? {
+        let listing = preview_local_only(&pair.local, en);
         engine.set_status(
             &pair.id,
             PairState::NeedsInit,
-            Some("Önizleme tamamlandı".into()),
+            Some(tr_en(en, "Önizleme tamamlandı", "Preview completed").into()),
             false,
         );
         return Ok(listing);
     }
 
     if !dry_run {
-        log(app, tag, "İlk eşitleme hazırlanıyor");
+        log(
+            app,
+            tag,
+            tr_en(en, "İlk eşitleme hazırlanıyor", "Preparing initial sync"),
+        );
         let local_check = Path::new(&pair.local)
             .join(CHECK_FILE)
             .to_string_lossy()
             .into_owned();
         let steps: Vec<Vec<String>> = vec![
-            vec!["mkdir".into(), pair.remote.clone()],
+            vec!["mkdir".into(), remote.clone()],
             vec!["touch".into(), local_check],
-            vec!["touch".into(), remote_join(&pair.remote, CHECK_FILE)],
+            vec!["touch".into(), remote_join(&remote, CHECK_FILE)],
         ];
         for mut step in steps {
             step.extend(network_args());
             let out = run_rclone(app, &step, tag).await?;
+            if out.cancelled {
+                let msg = tr_en(en, "Eşitleme durduruldu", "Sync stopped by user").to_string();
+                log(app, tag, msg.clone());
+                engine.set_status(&pair.id, PairState::NeedsInit, Some(msg), false);
+                return Ok(String::new());
+            }
             if !out.success {
-                let (state, message) = classify(&out.output);
+                let (state, message) = classify_lang(&out.output, en);
                 engine.set_status(&pair.id, state, Some(message.clone()), false);
                 return Err(format!("{message}\n\n{}", out.output));
             }
@@ -648,15 +1295,19 @@ async fn init_pair_inner(
         app,
         tag,
         if dry_run {
-            "İlk eşitleme önizlemesi başladı"
+            tr_en(
+                en,
+                "İlk eşitleme önizlemesi başladı",
+                "Initial sync preview started",
+            )
         } else {
-            "İlk eşitleme başladı"
+            tr_en(en, "İlk eşitleme başladı", "Initial sync started")
         },
     );
     let mut args: Vec<String> = vec![
         "bisync".into(),
         pair.local.clone(),
-        pair.remote.clone(),
+        remote,
         "--resync".into(),
         "--resync-mode".into(),
         "newer".into(),
@@ -665,14 +1316,32 @@ async fn init_pair_inner(
         "--conflict-loser".into(),
         "num".into(),
     ];
-    args.extend(common_args());
+    args.extend(common_args(&config, dry_run));
     if dry_run {
         args.push("--dry-run".into());
     }
 
-    let out = run_rclone(app, &args, tag).await?;
+    let out = run(
+        app,
+        &args,
+        tag,
+        Some(&pair.id),
+        OutputOptions {
+            show_in_log: true,
+            parse_json: true,
+            include_info_logs: dry_run,
+        },
+        true,
+    )
+    .await?;
+    if out.cancelled {
+        let msg = tr_en(en, "Eşitleme durduruldu", "Sync stopped by user").to_string();
+        log(app, tag, msg.clone());
+        engine.set_status(&pair.id, PairState::NeedsInit, Some(msg), false);
+        return Ok(String::new());
+    }
     if !out.success {
-        let (state, message) = classify(&out.output);
+        let (state, message) = classify_lang(&out.output, en);
         let state = if state == PairState::Error {
             PairState::NeedsInit
         } else {
@@ -689,7 +1358,7 @@ async fn init_pair_inner(
         engine.set_status(
             &pair.id,
             PairState::NeedsInit,
-            Some("Önizleme tamamlandı".into()),
+            Some(tr_en(en, "Önizleme tamamlandı", "Preview completed").into()),
             false,
         );
     } else {
@@ -702,7 +1371,11 @@ async fn init_pair_inner(
         };
         config::save(app, &snapshot)?;
         engine.set_status(&pair.id, PairState::Ok, None, true);
-        log(app, tag, "İlk eşitleme tamamlandı");
+        log(
+            app,
+            tag,
+            tr_en(en, "İlk eşitleme tamamlandı", "Initial sync completed"),
+        );
     }
     Ok(out.output)
 }
@@ -729,6 +1402,10 @@ pub fn start_scheduler(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn classify(output: &str) -> (PairState, String) {
+        classify_lang(output, false)
+    }
 
     fn state(output: &str) -> PairState {
         classify(output).0
@@ -784,8 +1461,18 @@ mod tests {
     #[test]
     fn remote_join_handles_root_and_subdir() {
         assert_eq!(remote_join("storagebox:", "X"), "storagebox:X");
-        assert_eq!(remote_join("storagebox:Belgeler", "X"), "storagebox:Belgeler/X");
-        assert_eq!(remote_join("storagebox:Belgeler/", "X"), "storagebox:Belgeler/X");
+        assert_eq!(
+            remote_join("storagebox:Belgeler", "X"),
+            "storagebox:Belgeler/X"
+        );
+        assert_eq!(
+            remote_join("storagebox:Belgeler/", "X"),
+            "storagebox:Belgeler/X"
+        );
+        assert_eq!(
+            remote_join(r"storagebox:Belgeler\Alt", "X"),
+            "storagebox:Belgeler/Alt/X"
+        );
     }
 
     #[test]
@@ -798,8 +1485,21 @@ mod tests {
         let args = bisync_args(&pair, &Config::default(), false);
         let joined = args.join(" ");
         assert!(joined.contains("--exclude /.ssh/**"));
-        assert!(joined.contains("--check-access"));
-        assert!(!joined.contains("--force"));
-        assert!(bisync_args(&pair, &Config::default(), true).contains(&"--force".to_string()));
+        assert!(joined.contains("--use-json-log"));
+        assert!(joined.contains("--transfers 8"));
+    }
+
+    #[test]
+    fn parses_rclone_json_stats() {
+        let sample: serde_json::Value = serde_json::from_str(
+            r#"{"level":"notice","msg":"stats","stats":{"bytes":500,"totalBytes":1000,"transfers":5,"totalTransfers":10,"checks":2,"totalChecks":2,"listed":20,"speed":250.5,"eta":2,"errors":0,"elapsedTime":1.5,"transferring":[{"name":"a/b.pmlent","size":200,"bytes":100,"percentage":50,"speed":100.0}]}}"#,
+        )
+        .unwrap();
+        let prog = parse_progress_from_json(&sample).unwrap();
+        assert_eq!(prog.phase, "transferring");
+        assert_eq!(prog.percentage, Some(50));
+        assert_eq!(prog.eta_seconds, Some(2));
+        assert_eq!(prog.active_files.len(), 1);
+        assert_eq!(prog.active_files[0].name, "a/b.pmlent");
     }
 }

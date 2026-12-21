@@ -17,7 +17,13 @@ fn should_ignore_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    name == "RCLONE_TEST" || name.ends_with(".partial") || name.ends_with(".lck")
+    name == "RCLONE_TEST"
+        || name == ".directory"
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.starts_with("~$")
+        || name.starts_with(".sync_")
+        || name.ends_with(".partial")
+        || name.ends_with(".lck")
 }
 
 fn match_pair<'a>(pairs: &'a [SyncPair], path: &Path) -> Option<&'a SyncPair> {
@@ -44,6 +50,32 @@ fn pair_blocked(engine: &Engine, id: &str) -> bool {
     )
 }
 
+fn format_watch_error(path: &Path, err: &notify::Error, en: bool) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_inotify_limit = lower.contains("no space left on device")
+        || lower.contains("os error 28")
+        || lower.contains("max_user_watches")
+        || lower.contains("inotify");
+    if is_inotify_limit {
+        if en {
+            format!(
+                "Could not watch folder ({}) — Linux inotify watch limit reached. Run: echo \"fs.inotify.max_user_watches=524288\" | sudo tee /etc/sysctl.d/99-inotify.conf && sudo sysctl --system",
+                path.display()
+            )
+        } else {
+            format!(
+                "Klasör izlenemedi ({}) — Linux inotify izleme limiti doldu. Çözüm için terminalde çalıştır: echo \"fs.inotify.max_user_watches=524288\" | sudo tee /etc/sysctl.d/99-inotify.conf && sudo sysctl --system",
+                path.display()
+            )
+        }
+    } else if en {
+        format!("Could not watch folder ({}): {raw}", path.display())
+    } else {
+        format!("Klasör izlenemedi ({}): {raw}", path.display())
+    }
+}
+
 pub fn start_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
@@ -59,7 +91,16 @@ pub fn start_watcher(app: AppHandle) {
             }) {
                 Ok(w) => w,
                 Err(err) => {
-                    sync::log(&app, None, format!("Dosya izleyici başlatılamadı: {err}"));
+                    let en = app.state::<Arc<Engine>>().config().is_en();
+                    sync::log(
+                        &app,
+                        None,
+                        if en {
+                            format!("Could not start file watcher: {err}")
+                        } else {
+                            format!("Dosya izleyici başlatılamadı: {err}")
+                        },
+                    );
                     return;
                 }
             };
@@ -96,6 +137,7 @@ pub fn start_watcher(app: AppHandle) {
                     }
                     let engine = app.state::<Arc<Engine>>();
                     let config = engine.config();
+                    let en = config.is_en();
 
                     let desired: HashMap<String, PathBuf> = if config.watch_changes {
                         config
@@ -139,7 +181,7 @@ pub fn start_watcher(app: AppHandle) {
                                         sync::log(
                                             &app,
                                             None,
-                                            format!("Klasör izlenemedi ({}): {err}", path.display()),
+                                            format_watch_error(&path, &err, en),
                                         );
                                     }
                                 }
@@ -230,5 +272,7 @@ mod tests {
         assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/RCLONE_TEST")).is_none());
         assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/file.partial")).is_none());
         assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/bisync.lck")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/.directory")).is_none());
+        assert!(match_pair(&pairs, Path::new("/home/u/Belgeler/Thumbs.db")).is_none());
     }
 }

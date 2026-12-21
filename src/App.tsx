@@ -12,13 +12,25 @@ import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import type {
   Config,
+  LanguageSetting,
   LogLine,
-  PairState,
   PairStatus,
   RemoteConfig,
+  ResolvedLang,
   Snapshot,
   SyncPair,
+  SyncProgress,
 } from "./types";
+import {
+  STRINGS,
+  formatBytes,
+  formatCount,
+  formatEta,
+  formatFinishClock,
+  formatSpeed,
+  resolveLang,
+  type Strings,
+} from "./i18n";
 import "./App.css";
 
 type Tab = "pairs" | "remote" | "settings" | "logs";
@@ -26,28 +38,20 @@ type Call = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T | unde
 
 const MAX_LOGS = 1000;
 
-const STATE_LABELS: Record<PairState, string> = {
-  idle: "Bekliyor",
-  syncing: "Eşitleniyor",
-  ok: "Güncel",
-  error: "Hata",
-  offline: "Çevrimdışı",
-  needs_init: "İlk eşitleme gerekli",
-  blocked: "Onay bekliyor",
-};
-
-function overall(snapshot: Snapshot | null): { label: string; tone: string } {
-  if (!snapshot) return { label: "Yükleniyor", tone: "muted" };
-  if (snapshot.running) return { label: "Eşitleniyor", tone: "busy" };
-  if (snapshot.paused) return { label: "Duraklatıldı", tone: "muted" };
+function overall(
+  snapshot: Snapshot | null,
+  t: Strings,
+): { label: string; tone: string } {
+  if (!snapshot) return { label: t.overall.loading, tone: "muted" };
+  if (snapshot.running) return { label: t.overall.syncing, tone: "busy" };
+  if (snapshot.paused) return { label: t.overall.paused, tone: "muted" };
   const states = Object.values(snapshot.pairs).map((s) => s.state);
-  if (states.includes("offline")) return { label: "Çevrimdışı", tone: "warn" };
-  if (states.includes("error")) return { label: "Sorun var", tone: "bad" };
-  if (states.includes("blocked")) return { label: "Onay bekliyor", tone: "warn" };
-  if (states.includes("needs_init"))
-    return { label: "Kurulum bekliyor", tone: "warn" };
-  if (states.length === 0) return { label: "Klasör yok", tone: "muted" };
-  return { label: "Güncel", tone: "good" };
+  if (states.includes("offline")) return { label: t.overall.offline, tone: "warn" };
+  if (states.includes("error")) return { label: t.overall.error, tone: "bad" };
+  if (states.includes("blocked")) return { label: t.overall.blocked, tone: "warn" };
+  if (states.includes("needs_init")) return { label: t.overall.needsInit, tone: "warn" };
+  if (states.length === 0) return { label: t.overall.noFolders, tone: "muted" };
+  return { label: t.overall.upToDate, tone: "good" };
 }
 
 function errorText(err: unknown): string {
@@ -64,10 +68,15 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [availableUpdate, setAvailableUpdate] = useState<Awaited<ReturnType<typeof check>> | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Awaited<ReturnType<typeof check>> | null>(
+    null,
+  );
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const pendingLogs = useRef<LogLine[]>([]);
+
+  const lang: ResolvedLang = resolveLang(config?.language);
+  const t = STRINGS[lang];
 
   useEffect(() => {
     const runCheck = () => {
@@ -88,7 +97,7 @@ export default function App() {
   async function installBannerUpdate() {
     if (!availableUpdate) return;
     if (snapshot?.running) {
-      setError("Eşitleme sürerken güncelleme kurulamaz. Bitmesini bekle.");
+      setError(t.updateBanner.busyError);
       return;
     }
     setInstallingUpdate(true);
@@ -96,7 +105,7 @@ export default function App() {
       await availableUpdate.downloadAndInstall();
       await relaunch();
     } catch (err) {
-      setError(`Güncelleme kurulamadı: ${errorText(err)}`);
+      setError(`${t.updateBanner.installFailed} ${errorText(err)}`);
       setInstallingUpdate(false);
     }
   }
@@ -107,10 +116,14 @@ export default function App() {
     invoke<Snapshot>("get_state").then(setSnapshot).catch(() => {});
     invoke<LogLine[]>("get_logs").then(setLogs).catch(() => {});
     const unlistenState = listen<Snapshot>("state", (e) => setSnapshot(e.payload));
+    const unlistenBatch = listen<LogLine[]>("logs_batch", (e) => {
+      if (e.payload.length > 0) {
+        pendingLogs.current.push(...e.payload);
+      }
+    });
     const unlistenLog = listen<LogLine>("log", (e) => {
       pendingLogs.current.push(e.payload);
     });
-    // rclone can emit thousands of lines per second; batch them into one render.
     const flush = window.setInterval(() => {
       if (pendingLogs.current.length === 0) return;
       const batch = pendingLogs.current;
@@ -120,11 +133,12 @@ export default function App() {
     return () => {
       window.clearInterval(flush);
       unlistenState.then((f) => f());
+      unlistenBatch.then((f) => f());
       unlistenLog.then((f) => f());
     };
   }, []);
 
-  const status = overall(snapshot);
+  const status = overall(snapshot, t);
 
   const call: Call = async <T,>(cmd: string, args?: Record<string, unknown>) => {
     setError(null);
@@ -142,6 +156,16 @@ export default function App() {
     return next;
   };
 
+  async function switchLanguage(nextLang: ResolvedLang) {
+    await applyConfig(call<Config>("save_language", { language: nextLang }));
+  }
+
+  async function stopSync() {
+    if (confirm(t.topbar.stopConfirm)) {
+      await call("cancel_sync");
+    }
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -157,30 +181,52 @@ export default function App() {
           </div>
         </div>
         <div className="actions">
+          <div className="segmented lang-switch" role="group" aria-label="Language">
+            <button
+              className={lang === "tr" ? "active" : ""}
+              onClick={() => switchLanguage("tr")}
+              title="Türkçe"
+            >
+              TR
+            </button>
+            <button
+              className={lang === "en" ? "active" : ""}
+              onClick={() => switchLanguage("en")}
+              title="English"
+            >
+              EN
+            </button>
+          </div>
           <button
             className="ghost"
             disabled={!snapshot}
             onClick={() => call("set_paused", { paused: !snapshot?.paused })}
           >
-            {snapshot?.paused ? "Devam et" : "Duraklat"}
+            {snapshot?.paused ? t.topbar.resume : t.topbar.pause}
           </button>
-          <button
-            className="primary"
-            disabled={!snapshot || snapshot.running}
-            onClick={() => call("sync_now", { id: null })}
-          >
-            {snapshot?.running ? "Eşitleniyor…" : "Şimdi eşitle"}
-          </button>
+          {snapshot?.running ? (
+            <button className="danger" onClick={stopSync}>
+              {t.topbar.stop}
+            </button>
+          ) : (
+            <button
+              className="primary"
+              disabled={!snapshot}
+              onClick={() => call("sync_now", { id: null })}
+            >
+              {t.topbar.syncNow}
+            </button>
+          )}
         </div>
       </header>
 
       <nav className="tabs">
         {(
           [
-            ["pairs", "Klasörler"],
-            ["remote", "Bağlantı"],
-            ["settings", "Ayarlar"],
-            ["logs", "Kayıtlar"],
+            ["pairs", t.tabs.pairs],
+            ["remote", t.tabs.remote],
+            ["settings", t.tabs.settings],
+            ["logs", t.tabs.logs],
           ] as [Tab, string][]
         ).map(([id, label]) => (
           <button
@@ -196,7 +242,7 @@ export default function App() {
       {availableUpdate && (
         <div className="banner update">
           <span>
-            Yeni sürüm hazır: <b>v{availableUpdate.version}</b>
+            {t.updateBanner.ready} <b>v{availableUpdate.version}</b>
           </span>
           <div className="actions">
             <button
@@ -204,21 +250,21 @@ export default function App() {
               disabled={installingUpdate}
               onClick={installBannerUpdate}
             >
-              {installingUpdate ? "İndiriliyor…" : "Şimdi güncelle"}
+              {installingUpdate ? t.updateBanner.downloading : t.updateBanner.updateNow}
             </button>
             <button
               className="ghost"
               disabled={installingUpdate}
               onClick={() => setAvailableUpdate(null)}
             >
-              Sonra
+              {t.updateBanner.later}
             </button>
           </div>
         </div>
       )}
 
       {error && (
-        <div className="banner bad" onClick={() => setError(null)} title="Kapatmak için tıkla">
+        <div className="banner bad" onClick={() => setError(null)} title={t.dismissError}>
           <pre>{error}</pre>
         </div>
       )}
@@ -230,17 +276,26 @@ export default function App() {
             snapshot={snapshot}
             call={call}
             applyConfig={applyConfig}
+            lang={lang}
+            t={t}
+            onStopSync={stopSync}
           />
         )}
         {config && tab === "remote" && (
-          <RemoteTab config={config} onConfig={setConfig} />
+          <RemoteTab config={config} onConfig={setConfig} t={t} />
         )}
         {config && tab === "settings" && (
-          <SettingsTab config={config} call={call} applyConfig={applyConfig} />
+          <SettingsTab
+            config={config}
+            call={call}
+            applyConfig={applyConfig}
+            t={t}
+          />
         )}
         {tab === "logs" && (
           <LogsTab
             logs={logs}
+            t={t}
             onClear={async () => {
               await call("clear_logs");
               pendingLogs.current = [];
@@ -253,16 +308,110 @@ export default function App() {
   );
 }
 
+function ProgressPanel({
+  progress,
+  lang,
+  t,
+}: {
+  progress: SyncProgress | null;
+  lang: ResolvedLang;
+  t: Strings;
+}) {
+  const [showFiles, setShowFiles] = useState(false);
+
+  const phaseLabel =
+    (progress && t.phaseLabels[progress.phase]) || t.phaseLabels.listing;
+  const pct = progress?.percentage ?? null;
+  const speed = progress ? formatSpeed(progress.speed, lang) : "";
+  const eta = progress ? formatEta(progress.etaSeconds, lang) : "";
+  const finishClock = progress ? formatFinishClock(progress.etaSeconds) : "";
+
+  const statsParts: string[] = [];
+  if (progress) {
+    if (progress.totalBytes > 0) {
+      statsParts.push(
+        `${formatBytes(progress.bytes, lang)} / ${formatBytes(progress.totalBytes, lang)}`,
+      );
+    }
+    if (progress.totalTransfers > 0) {
+      statsParts.push(
+        `${formatCount(progress.transfers, lang)} / ${formatCount(progress.totalTransfers, lang)} ${t.pairs.filesLabel}`,
+      );
+    } else if (progress.listed > 0) {
+      statsParts.push(`${formatCount(progress.listed, lang)} ${t.pairs.listedLabel}`);
+    }
+    if (speed) statsParts.push(speed);
+    if (eta) {
+      statsParts.push(finishClock ? `${eta} (${t.pairs.etaFinish} ${finishClock})` : eta);
+    }
+    if (progress.errors > 0) {
+      statsParts.push(`${formatCount(progress.errors, lang)} ${t.pairs.errorsLabel}`);
+    }
+  }
+
+  return (
+    <div className="progress-box">
+      <div className="progress-head">
+        <span className="progress-phase">{phaseLabel}</span>
+        <span className="progress-pct">
+          {pct !== null ? (lang === "tr" ? `%${pct}` : `${pct}%`) : "…"}
+        </span>
+      </div>
+      <div className="progress-track">
+        <div
+          className={pct === null ? "progress-fill indeterminate" : "progress-fill"}
+          style={pct !== null ? { width: `${Math.min(100, Math.max(0, pct))}%` } : undefined}
+        />
+      </div>
+      {statsParts.length > 0 && (
+        <div className="progress-stats">{statsParts.join(" · ")}</div>
+      )}
+      {progress && progress.activeFiles.length > 0 && (
+        <div className="active-files-wrap">
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setShowFiles((v) => !v)}
+          >
+            {t.pairs.activeFiles} ({progress.activeFiles.length}) {showFiles ? "▴" : "▾"}
+          </button>
+          {showFiles && (
+            <div className="active-files">
+              {progress.activeFiles.map((f) => (
+                <div key={f.name} className="active-file-row">
+                  <span className="active-file-name" title={f.name}>
+                    {basename(f.name)}
+                  </span>
+                  <span className="active-file-meta">
+                    {lang === "tr" ? `%${f.percentage}` : `${f.percentage}%`}
+                    {f.size > 0 ? ` · ${formatBytes(f.size, lang)}` : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PairsTab({
   config,
   snapshot,
   call,
   applyConfig,
+  lang,
+  t,
+  onStopSync,
 }: {
   config: Config;
   snapshot: Snapshot | null;
   call: Call;
   applyConfig: (p: Promise<Config | undefined>) => Promise<Config | undefined>;
+  lang: ResolvedLang;
+  t: Strings;
+  onStopSync: () => void;
 }) {
   const [local, setLocal] = useState("");
   const [remote, setRemote] = useState("");
@@ -309,8 +458,9 @@ function PairsTab({
     <div className="stack">
       {config.pairs.length === 0 && (
         <div className="empty">
-          Henüz eşitlenen klasör yok. Önce <b>Bağlantı</b> sekmesinden Storage
-          Box bağlantısını kur, sonra aşağıdan bir klasör ekle.
+          {t.pairs.emptyPrefix}
+          <b>{t.pairs.emptyTabName}</b>
+          {t.pairs.emptySuffix}
         </div>
       )}
 
@@ -319,7 +469,9 @@ function PairsTab({
           state: pair.initialized ? "idle" : "needs_init",
           lastSync: null,
           message: null,
+          progress: null,
         };
+        const isThisSyncing = st.state === "syncing";
         const disabled = !snapshot || snapshot.running || busy !== null;
         const needsInit = !pair.initialized || st.state === "needs_init";
         return (
@@ -332,25 +484,34 @@ function PairsTab({
                 </div>
               </div>
               <span className={`badge ${st.state}`}>
-                {busy === pair.id ? "Çalışıyor…" : STATE_LABELS[st.state]}
+                {busy === pair.id && !isThisSyncing
+                  ? t.pairs.working
+                  : t.stateLabels[st.state]}
               </span>
             </div>
+            {isThisSyncing && (
+              <ProgressPanel progress={st.progress} lang={lang} t={t} />
+            )}
             <div className="meta">
-              {st.lastSync ? `Son eşitleme: ${st.lastSync}` : "Henüz eşitlenmedi"}
+              {st.lastSync ? `${t.pairs.lastSync} ${st.lastSync}` : t.pairs.neverSynced}
               {st.message && <span className="message"> · {st.message}</span>}
             </div>
             <div className="card-actions">
-              {needsInit ? (
+              {isThisSyncing ? (
+                <button className="danger" onClick={onStopSync}>
+                  {t.pairs.stopSync}
+                </button>
+              ) : needsInit ? (
                 <>
                   <button disabled={disabled} onClick={() => runInit(pair, true)}>
-                    Önizle
+                    {t.pairs.preview}
                   </button>
                   <button
                     className="primary"
                     disabled={disabled}
                     onClick={() => runInit(pair, false)}
                   >
-                    İlk eşitlemeyi başlat
+                    {t.pairs.startInit}
                   </button>
                 </>
               ) : st.state === "blocked" ? (
@@ -359,21 +520,17 @@ function PairsTab({
                     className="primary"
                     disabled={disabled}
                     onClick={() => {
-                      if (
-                        confirm(
-                          `"${pair.name}" klasöründe silinen dosyalar karşı tarafta da silinecek. Silmeleri bilerek yaptıysan onayla. Emin değilsen Kayıtlar sekmesinden hangi dosyaların silineceğine bak.`,
-                        )
-                      )
+                      if (confirm(t.pairs.confirmDeletesPrompt(pair.name)))
                         call("confirm_deletes", { id: pair.id });
                     }}
                   >
-                    Silmeyi onayla
+                    {t.pairs.confirmDeletes}
                   </button>
                   <button
                     disabled={disabled}
                     onClick={() => call("sync_now", { id: pair.id })}
                   >
-                    Tekrar dene
+                    {t.pairs.retry}
                   </button>
                 </>
               ) : (
@@ -382,7 +539,7 @@ function PairsTab({
                   disabled={disabled}
                   onClick={() => call("sync_now", { id: pair.id })}
                 >
-                  Şimdi eşitle
+                  {t.pairs.syncNow}
                 </button>
               )}
               <label className="toggle">
@@ -398,21 +555,17 @@ function PairsTab({
                     )
                   }
                 />
-                Otomatik eşitle
+                {t.pairs.autoSync}
               </label>
               <button
                 className="danger ghost"
                 disabled={disabled}
                 onClick={() => {
-                  if (
-                    confirm(
-                      `"${pair.name}" eşitlemeden kaldırılsın mı? Hiçbir dosya silinmez.`,
-                    )
-                  )
+                  if (confirm(t.pairs.removeConfirm(pair.name)))
                     applyConfig(call<Config>("remove_pair", { id: pair.id }));
                 }}
               >
-                Kaldır
+                {t.pairs.remove}
               </button>
             </div>
           </div>
@@ -420,33 +573,33 @@ function PairsTab({
       })}
 
       <div className="card add">
-        <h3>Klasör ekle</h3>
+        <h3>{t.pairs.addTitle}</h3>
         <div className="grid">
           <label>
-            Yerel klasör
+            {t.pairs.localFolder}
             <div className="row">
               <input
                 value={local}
                 onChange={(e) => setLocal(e.target.value)}
-                placeholder="/home/kullanici/Belgeler"
+                placeholder={t.pairs.localPlaceholder}
               />
-              <button onClick={pickLocal}>Seç</button>
+              <button onClick={pickLocal}>{t.pairs.choose}</button>
             </div>
           </label>
           <label>
-            Uzak konum
+            {t.pairs.remotePath}
             <input
               value={remote}
               onChange={(e) => setRemote(e.target.value)}
-              placeholder={`${config.remote.name}:Belgeler`}
+              placeholder={`${config.remote.name}:${t.pairs.displayPlaceholder}`}
             />
           </label>
           <label>
-            Görünen ad
+            {t.pairs.displayName}
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Belgeler"
+              placeholder={t.pairs.displayPlaceholder}
             />
           </label>
         </div>
@@ -456,7 +609,7 @@ function PairsTab({
             disabled={!local.trim() || !remote.trim()}
             onClick={addPair}
           >
-            Ekle
+            {t.pairs.add}
           </button>
         </div>
       </div>
@@ -465,17 +618,13 @@ function PairsTab({
         <div className="modal-backdrop" onClick={() => busy === null && setPreview(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>
-              {preview.ok ? "Önizleme" : "Hata"}: {preview.pair.name}
+              {preview.ok ? t.pairs.previewTitle : t.pairs.errorTitle}: {preview.pair.name}
             </h3>
-            <p className="hint">
-              {preview.ok
-                ? "Aşağıda ilk eşitlemede yapılacak işlemler var. Hiçbir dosya değiştirilmedi. İlk eşitleme iki taraftaki dosyaları birleştirir ve aynı adlı dosyalardan daha yeni olanı korur. Hiçbir dosya silinmez."
-                : "İşlem tamamlanamadı. Ayrıntılar aşağıda."}
-            </p>
-            <pre className="output">{preview.output || "Değişiklik yok."}</pre>
+            <p className="hint">{preview.ok ? t.pairs.previewHint : t.pairs.errorHint}</p>
+            <pre className="output">{preview.output || t.pairs.noChanges}</pre>
             <div className="card-actions">
               <button disabled={busy !== null} onClick={() => setPreview(null)}>
-                Kapat
+                {t.pairs.close}
               </button>
               {preview.ok && (
                 <button
@@ -483,7 +632,7 @@ function PairsTab({
                   disabled={busy !== null}
                   onClick={() => runInit(preview.pair, false)}
                 >
-                  {busy ? "Eşitleniyor…" : "İlk eşitlemeyi başlat"}
+                  {busy ? t.topbar.syncing : t.pairs.startInit}
                 </button>
               )}
             </div>
@@ -497,9 +646,11 @@ function PairsTab({
 function RemoteTab({
   config,
   onConfig,
+  t,
 }: {
   config: Config;
   onConfig: (c: Config) => void;
+  t: Strings;
 }) {
   const [remote, setRemote] = useState<RemoteConfig>({
     ...config.remote,
@@ -538,22 +689,20 @@ function RemoteTab({
   return (
     <div className="stack">
       <div className="card">
-        <h3>Storage Box bağlantısı (SFTP)</h3>
-        <p className="hint">
-          Bağlantı rclone ayarlarına kaydedilir ve tüm trafik SSH ile şifrelenir.
-        </p>
+        <h3>{t.remote.title}</h3>
+        <p className="hint">{t.remote.hint}</p>
         <div className="grid">
           <label>
-            Bağlantı adı
+            {t.remote.name}
             <input
               value={remote.name}
               disabled={nameLocked}
-              title={nameLocked ? "Eşitlenen klasörler bu adı kullandığı için değiştirilemez" : ""}
+              title={nameLocked ? t.remote.nameLocked : ""}
               onChange={(e) => set({ name: e.target.value })}
             />
           </label>
           <label>
-            Sunucu
+            {t.remote.host}
             <input
               value={remote.host}
               onChange={(e) => set({ host: e.target.value })}
@@ -561,7 +710,7 @@ function RemoteTab({
             />
           </label>
           <label>
-            Port
+            {t.remote.port}
             <input
               type="number"
               min={1}
@@ -574,7 +723,7 @@ function RemoteTab({
             />
           </label>
           <label>
-            Kullanıcı adı
+            {t.remote.user}
             <input
               value={remote.user}
               onChange={(e) => set({ user: e.target.value })}
@@ -583,38 +732,38 @@ function RemoteTab({
           </label>
 
           <div className="wide">
-            Giriş yöntemi
+            {t.remote.authMethod}
             <div className="segmented">
               <button
                 className={remote.auth === "key" ? "active" : ""}
                 onClick={() => set({ auth: "key" })}
               >
-                SSH anahtarı (önerilen)
+                {t.remote.sshKeyRecommended}
               </button>
               <button
                 className={remote.auth === "password" ? "active" : ""}
                 onClick={() => set({ auth: "password" })}
               >
-                Şifre
+                {t.remote.password}
               </button>
             </div>
           </div>
 
           {remote.auth === "key" ? (
             <label className="wide">
-              Özel anahtar dosyası
+              {t.remote.privateKeyFile}
               <div className="row">
                 <input
                   value={remote.keyFile}
                   onChange={(e) => set({ keyFile: e.target.value })}
                   placeholder="~/.ssh/id_ed25519"
                 />
-                <button onClick={pickKey}>Seç</button>
+                <button onClick={pickKey}>{t.remote.choose}</button>
               </div>
             </label>
           ) : (
             <label className="wide">
-              Storage Box şifresi
+              {t.remote.storageBoxPassword}
               <input
                 type="password"
                 autoComplete="off"
@@ -622,21 +771,17 @@ function RemoteTab({
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={
                   config.remote.auth === "password"
-                    ? "Kayıtlı şifreyi korumak için boş bırak"
-                    : "Şifreni gir"
+                    ? t.remote.keepPasswordPlaceholder
+                    : t.remote.enterPasswordPlaceholder
                 }
               />
             </label>
           )}
         </div>
-        <p className="hint">
-          {remote.auth === "key"
-            ? "Açık anahtarın (.pub) Hetzner panelindeki SSH keys bölümüne eklenmiş olmalı. Diskte şifre tutulmaz."
-            : "Şifre bu uygulamanın ayarlarına yazılmaz; rclone ayar dosyasında gizlenmiş (obscured) biçimde saklanır. Bu gerçek bir şifreleme değildir, daha güvenli seçenek SSH anahtarıdır."}
-        </p>
+        <p className="hint">{remote.auth === "key" ? t.remote.keyHint : t.remote.passwordHint}</p>
         <div className="card-actions">
           <button className="primary" disabled={busy} onClick={save}>
-            {busy ? "Test ediliyor…" : "Kaydet ve test et"}
+            {busy ? t.remote.testing : t.remote.saveAndTest}
           </button>
         </div>
         {result && (
@@ -651,45 +796,56 @@ function SettingsTab({
   config,
   call,
   applyConfig,
+  t,
 }: {
   config: Config;
   call: Call;
   applyConfig: (p: Promise<Config | undefined>) => Promise<Config | undefined>;
+  t: Strings;
 }) {
   const [interval, setIntervalMinutes] = useState(config.intervalMinutes);
   const [maxDelete, setMaxDelete] = useState(config.maxDelete);
+  const [transfers, setTransfers] = useState(config.transfers || 8);
+  const [extraExcludesText, setExtraExcludesText] = useState(
+    (config.extraExcludes ?? []).join("\n"),
+  );
   const [watchChanges, setWatchChanges] = useState(config.watchChanges);
   const [rclonePath, setRclonePath] = useState(config.rclonePath);
-  const [version, setVersion] = useState<string>("Kontrol ediliyor…");
+  const [language, setLanguage] = useState<LanguageSetting>(config.language || "auto");
+  const [version, setVersion] = useState<string>(t.settings.checking);
   const [autostart, setAutostart] = useState(false);
   const [saved, setSaved] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [updating, setUpdating] = useState(false);
 
+  useEffect(() => {
+    setLanguage(config.language || "auto");
+  }, [config.language]);
+
   async function checkUpdates() {
     setUpdating(true);
-    setUpdateMsg("Kontrol ediliyor…");
+    setUpdateMsg(t.settings.checkingUpdates);
     try {
       const update = await check();
       if (!update) {
         const current = await getVersion().catch(() => "");
-        setUpdateMsg(current ? `Uygulama güncel (v${current}).` : "Uygulama güncel.");
+        setUpdateMsg(t.settings.upToDate(current));
         return;
       }
-      if (confirm(`Yeni sürüm bulundu (v${update.version}). İndirip kurulsun mu?`)) {
+      if (confirm(t.settings.newVersionConfirm(update.version))) {
         const state = await invoke<Snapshot>("get_state");
         if (state.running) {
-          setUpdateMsg("Eşitleme sürüyor, bitince tekrar dene.");
+          setUpdateMsg(t.settings.syncRunningUpdateWait);
           return;
         }
-        setUpdateMsg(`v${update.version} indiriliyor…`);
+        setUpdateMsg(t.settings.downloadingVersion(update.version));
         await update.downloadAndInstall();
         await relaunch();
       } else {
-        setUpdateMsg(`v${update.version} hazır.`);
+        setUpdateMsg(t.settings.versionReady(update.version));
       }
     } catch (err) {
-      setUpdateMsg(`Kontrol edilemedi: ${errorText(err)}`);
+      setUpdateMsg(t.settings.checkFailed(errorText(err)));
     } finally {
       setUpdating(false);
     }
@@ -698,7 +854,7 @@ function SettingsTab({
   const checkVersion = () =>
     invoke<string>("rclone_version")
       .then(setVersion)
-      .catch((err) => setVersion(`Bulunamadı: ${errorText(err)}`));
+      .catch((err) => setVersion(`${t.settings.notFound} ${errorText(err)}`));
 
   useEffect(() => {
     checkVersion();
@@ -706,12 +862,19 @@ function SettingsTab({
   }, []);
 
   async function save() {
+    const extraExcludes = extraExcludesText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith("-"));
     const next = await applyConfig(
       call<Config>("save_settings", {
         intervalMinutes: interval,
         maxDelete,
         watchChanges,
         rclonePath,
+        transfers,
+        extraExcludes,
+        language,
       }),
     );
     if (!next) return;
@@ -732,13 +895,16 @@ function SettingsTab({
   const intervals = [5, 10, 15, 30, 60, 120];
   if (!intervals.includes(interval)) intervals.push(interval);
 
+  const transferOptions = [2, 4, 8, 12, 16, 24, 32];
+  if (!transferOptions.includes(transfers)) transferOptions.push(transfers);
+
   return (
     <div className="stack">
       <div className="card">
-        <h3>Eşitleme</h3>
+        <h3>{t.settings.syncSection}</h3>
         <div className="grid">
           <label>
-            Otomatik eşitleme aralığı
+            {t.settings.interval}
             <select
               value={interval}
               onChange={(e) => setIntervalMinutes(Number(e.target.value))}
@@ -747,13 +913,13 @@ function SettingsTab({
                 .sort((a, b) => a - b)
                 .map((m) => (
                   <option key={m} value={m}>
-                    {m} dakika
+                    {m} {t.settings.minutesUnit}
                   </option>
                 ))}
             </select>
           </label>
           <label>
-            Onaysız silme sınırı (%)
+            {t.settings.maxDelete}
             <input
               type="number"
               min={1}
@@ -764,12 +930,47 @@ function SettingsTab({
               }
             />
           </label>
+          <label>
+            {t.settings.transfers}
+            <select
+              value={transfers}
+              onChange={(e) => setTransfers(Number(e.target.value))}
+            >
+              {transferOptions
+                .sort((a, b) => a - b)
+                .map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label>
+            {t.settings.language}
+            <select
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as LanguageSetting)}
+            >
+              <option value="auto">{t.settings.langAuto}</option>
+              <option value="tr">Türkçe</option>
+              <option value="en">English</option>
+            </select>
+          </label>
           <label className="wide">
-            rclone yolu (boş bırakılırsa PATH'teki kullanılır)
+            {t.settings.rclonePath}
             <input
               value={rclonePath}
               onChange={(e) => setRclonePath(e.target.value)}
               placeholder="C:\Program Files\rclone\rclone.exe"
+            />
+          </label>
+          <label className="wide">
+            {t.settings.extraExcludes}
+            <textarea
+              rows={3}
+              value={extraExcludesText}
+              onChange={(e) => setExtraExcludesText(e.target.value)}
+              placeholder={t.settings.extraExcludesPlaceholder}
             />
           </label>
         </div>
@@ -779,36 +980,32 @@ function SettingsTab({
             checked={watchChanges}
             onChange={(e) => setWatchChanges(e.target.checked)}
           />
-          Dosya değiştiğinde otomatik eşitle (5 sn bekleme ile)
+          {t.settings.watchChanges}
         </label>
         <p className="hint">
-          Bir eşitlemede dosyaların bu oranından fazlası silinecekse işlem durur ve
-          senden onay ister. rclone: {version}
+          {t.settings.transfersHint} {t.settings.syncHintPrefix} {version}
         </p>
         <div className="card-actions">
           <button className="primary" onClick={save}>
-            {saved ? "Kaydedildi ✓" : "Kaydet"}
+            {saved ? t.settings.saved : t.settings.save}
           </button>
         </div>
       </div>
 
       <div className="card">
-        <h3>Sistem</h3>
+        <h3>{t.settings.systemSection}</h3>
         <label className="toggle">
           <input
             type="checkbox"
             checked={autostart}
             onChange={(e) => toggleAutostart(e.target.checked)}
           />
-          Bilgisayar açılınca arka planda başlat
+          {t.settings.autostart}
         </label>
-        <p className="hint">
-          Pencereyi kapatınca uygulama sistem tepsisinde çalışmaya devam eder.
-          Tamamen kapatmak için tepsi menüsünden Çıkış'ı seç.
-        </p>
+        <p className="hint">{t.settings.trayHint}</p>
         <div className="card-actions">
           <button disabled={updating} onClick={checkUpdates}>
-            {updating ? "Kontrol ediliyor…" : "Güncellemeleri kontrol et"}
+            {updating ? t.settings.checkingUpdates : t.settings.checkUpdates}
           </button>
           {updateMsg && <span className="hint">{updateMsg}</span>}
         </div>
@@ -817,7 +1014,15 @@ function SettingsTab({
   );
 }
 
-function LogsTab({ logs, onClear }: { logs: LogLine[]; onClear: () => void }) {
+function LogsTab({
+  logs,
+  t,
+  onClear,
+}: {
+  logs: LogLine[];
+  t: Strings;
+  onClear: () => void;
+}) {
   const endRef = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
 
@@ -838,12 +1043,12 @@ function LogsTab({ logs, onClear }: { logs: LogLine[]; onClear: () => void }) {
         <input
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="Kayıtlarda ara…"
+          placeholder={t.logs.searchPlaceholder}
         />
-        <button onClick={onClear}>Temizle</button>
+        <button onClick={onClear}>{t.logs.clear}</button>
       </div>
       <div className="logs">
-        {visible.length === 0 && <div className="hint">Kayıt yok.</div>}
+        {visible.length === 0 && <div className="hint">{t.logs.empty}</div>}
         {visible.map((l, i) => (
           <div key={`${l.time}-${i}`} className="log-line">
             <span className="time">{l.time}</span>
