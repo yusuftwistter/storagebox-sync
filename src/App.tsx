@@ -9,11 +9,13 @@ import {
   apiIsAutostartEnabled,
   apiListen,
   apiRelaunch,
+  apiRunServerSelfUpdate,
   isAuthRequiredError,
   isTauri,
   pickNativePath,
   reconnectEvents,
   setAuthRequiredHandler,
+  waitForServerBackOnline,
   type ServerUpdateInfo,
 } from "./api";
 import type {
@@ -86,6 +88,9 @@ export default function App() {
     ReturnType<typeof apiCheckUpdate>
   > | null>(null);
   const [serverUpdate, setServerUpdate] = useState<ServerUpdateInfo | null>(null);
+  const [serverUpdatePhase, setServerUpdatePhase] = useState<
+    "idle" | "downloading" | "restarting"
+  >("idle");
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
@@ -156,7 +161,7 @@ export default function App() {
         window.clearInterval(periodic);
       };
     }
-    if (!serverInfo) return;
+    if (!serverInfo || (serverInfo.authEnabled && !serverInfo.authenticated)) return;
     const runServerCheck = () => {
       apiCheckServerUpdate(serverInfo.version, serverInfo.platform)
         .then((u) => {
@@ -171,6 +176,41 @@ export default function App() {
       window.clearInterval(periodic);
     };
   }, [serverInfo]);
+
+  async function installServerUpdate(target?: ServerUpdateInfo | null) {
+    const info = target ?? serverUpdate;
+    if (!info) return;
+    if (snapshot?.running) {
+      setError(t.updateBanner.busyError);
+      return;
+    }
+    if (!confirm(t.server.confirmServerUpdate(info.version))) {
+      return;
+    }
+    setError(null);
+    setServerUpdatePhase("downloading");
+    try {
+      const resp = await apiRunServerSelfUpdate();
+      if (!resp.updated) {
+        setServerUpdate(null);
+        setServerUpdatePhase("idle");
+        return;
+      }
+      setServerUpdatePhase("restarting");
+      const back = await waitForServerBackOnline(resp.version);
+      if (back) {
+        window.location.reload();
+      } else {
+        setError(t.server.restartTimeout);
+        setServerUpdatePhase("idle");
+      }
+    } catch (err) {
+      if (!isAuthRequiredError(err)) {
+        setError(`${t.updateBanner.installFailed} ${errorText(err)}`);
+      }
+      setServerUpdatePhase("idle");
+    }
+  }
 
   async function installBannerUpdate() {
     if (!availableUpdate) return;
@@ -354,18 +394,50 @@ export default function App() {
       {serverUpdate && (
         <div className="banner update">
           <span>
-            {t.server.serverUpdateReady} <b>Storage Box Sync Server v{serverUpdate.version}</b>
+            {serverUpdatePhase === "restarting" ? (
+              t.server.restartingServer
+            ) : (
+              <>
+                {t.server.serverUpdateReady} <b>Storage Box Sync Server v{serverUpdate.version}</b>
+              </>
+            )}
           </span>
           <div className="actions">
+            {serverUpdate.selfUpdateSupported !== false ? (
+              <button
+                className="primary"
+                disabled={serverUpdatePhase !== "idle"}
+                onClick={() => installServerUpdate(serverUpdate)}
+              >
+                {serverUpdatePhase === "downloading"
+                  ? t.server.installingServerUpdate
+                  : serverUpdatePhase === "restarting"
+                    ? t.server.restartingServer
+                    : t.server.installServerUpdateNow}
+              </button>
+            ) : (
+              <a
+                className="btn-link primary"
+                href={serverUpdate.downloadUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t.server.downloadUpdate}
+              </a>
+            )}
             <a
-              className="btn-link primary"
-              href={serverUpdate.downloadUrl}
+              className="btn-link"
+              href={serverUpdate.releaseUrl}
               target="_blank"
               rel="noreferrer"
             >
-              {t.server.downloadUpdate}
+              {t.server.releaseNotes}
             </a>
-            <button className="ghost" onClick={() => setServerUpdate(null)}>
+            <button
+              className="ghost"
+              disabled={serverUpdatePhase !== "idle"}
+              onClick={() => setServerUpdate(null)}
+            >
               {t.updateBanner.later}
             </button>
           </div>
@@ -426,6 +498,9 @@ export default function App() {
             t={t}
             pickPath={pickPath}
             serverInfo={serverInfo}
+            serverUpdatePhase={serverUpdatePhase}
+            onServerUpdateFound={setServerUpdate}
+            onInstallServerUpdate={installServerUpdate}
             onRefreshServerInfo={async () => {
               const info = await apiInvoke<ServerInfo>("server_info").catch(() => null);
               if (info) setServerInfo(info);
@@ -1113,6 +1188,9 @@ function SettingsTab({
   t,
   pickPath,
   serverInfo,
+  serverUpdatePhase,
+  onServerUpdateFound,
+  onInstallServerUpdate,
   onRefreshServerInfo,
 }: {
   config: Config;
@@ -1121,6 +1199,9 @@ function SettingsTab({
   t: Strings;
   pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
   serverInfo: ServerInfo | null;
+  serverUpdatePhase: "idle" | "downloading" | "restarting";
+  onServerUpdateFound: (info: ServerUpdateInfo | null) => void;
+  onInstallServerUpdate: (info?: ServerUpdateInfo | null) => Promise<void>;
   onRefreshServerInfo: () => Promise<void>;
 }) {
   const [interval, setIntervalMinutes] = useState(config.intervalMinutes);
@@ -1198,10 +1279,12 @@ function SettingsTab({
         const plat = serverInfo?.platform ?? "linux";
         const found = await apiCheckServerUpdate(cur, plat);
         if (!found) {
+          onServerUpdateFound(null);
           setUpdateMsg(t.settings.upToDate(cur));
         } else {
+          onServerUpdateFound(found);
           setUpdateMsg(`${t.server.serverUpdateReady} v${found.version} (${found.tag})`);
-          window.open(found.releaseUrl, "_blank", "noopener,noreferrer");
+          await onInstallServerUpdate(found);
         }
         return;
       }
@@ -1665,9 +1748,24 @@ function SettingsTab({
           <div className="card">
             <h3>{t.settings.systemSection}</h3>
             <p className="hint">{t.server.updateChannelNote}</p>
+            <p className="hint">
+              {t.server.cliUpdateHint}{" "}
+              <code>storagebox-sync-server update</code> ·{" "}
+              <code>storagebox-sync-server status</code> ·{" "}
+              <code>storagebox-sync-server restart-service</code>
+            </p>
             <div className="card-actions">
-              <button disabled={updating} onClick={checkUpdates}>
-                {updating ? t.settings.checkingUpdates : t.server.checkServerUpdates}
+              <button
+                disabled={updating || serverUpdatePhase !== "idle"}
+                onClick={checkUpdates}
+              >
+                {serverUpdatePhase === "downloading"
+                  ? t.server.installingServerUpdate
+                  : serverUpdatePhase === "restarting"
+                    ? t.server.restartingServer
+                    : updating
+                      ? t.settings.checkingUpdates
+                      : t.server.checkServerUpdates}
               </button>
               {updateMsg && <span className="hint">{updateMsg}</span>}
             </div>

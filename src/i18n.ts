@@ -259,6 +259,13 @@ export interface Strings {
     downloadUpdate: string;
     serverUpdateReady: string;
     checkServerUpdates: string;
+    installServerUpdateNow: string;
+    installingServerUpdate: string;
+    restartingServer: string;
+    restartTimeout: string;
+    releaseNotes: string;
+    confirmServerUpdate: (ver: string) => string;
+    cliUpdateHint: string;
   };
 }
 
@@ -483,6 +490,14 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       downloadUpdate: "Sürümü indir",
       serverUpdateReady: "Yeni sunucu sürümü hazır:",
       checkServerUpdates: "Sunucu güncellemelerini kontrol et",
+      installServerUpdateNow: "Şimdi güncelle",
+      installingServerUpdate: "İndiriliyor ve doğrulanıyor…",
+      restartingServer: "Sunucu yeniden başlatılıyor, yeniden bağlanılıyor…",
+      restartTimeout: "Sunucu henüz yanıt vermedi; birkaç saniye sonra sayfayı yenileyin.",
+      releaseNotes: "Sürüm notları",
+      confirmServerUpdate: (ver) =>
+        `Storage Box Sync Server v${ver} indirilsin, SHA-256 ile doğrulansın ve servis otomatik yeniden başlatılsın mı?`,
+      cliUpdateHint: "RDP / SSH komut satırından güncelleme ve kontrol:",
     },
   },
   en: {
@@ -705,6 +720,14 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       downloadUpdate: "Download release",
       serverUpdateReady: "New server version available:",
       checkServerUpdates: "Check server updates",
+      installServerUpdateNow: "Update now",
+      installingServerUpdate: "Downloading & verifying…",
+      restartingServer: "Restarting server, reconnecting…",
+      restartTimeout: "Server has not responded yet; please reload the page in a few seconds.",
+      releaseNotes: "Release notes",
+      confirmServerUpdate: (ver) =>
+        `Download Storage Box Sync Server v${ver}, verify SHA-256, and automatically restart the service?`,
+      cliUpdateHint: "Update & manage from RDP / SSH command line:",
     },
   },
 };

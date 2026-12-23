@@ -84,6 +84,8 @@ jobs:
           TAG="server-v${VERSION}"
           TITLE="Storage Box Sync Server v${VERSION}"
           REPO="${GITHUB_REPOSITORY}"
+          WIN_SHA=$(sha256sum server-artifacts/storagebox-sync-server-windows-x64.exe | awk '{print $1}')
+          LIN_SHA=$(sha256sum server-artifacts/storagebox-sync-server-linux-x64 | awk '{print $1}')
 
           cat <<EOF > server-artifacts/server-latest.json
           {
@@ -95,6 +97,10 @@ jobs:
             "assets": {
               "windows": "https://github.com/${REPO}/releases/download/${TAG}/storagebox-sync-server-windows-x64.exe",
               "linux": "https://github.com/${REPO}/releases/download/${TAG}/storagebox-sync-server-linux-x64"
+            },
+            "checksums": {
+              "windows": "${WIN_SHA}",
+              "linux": "${LIN_SHA}"
             }
           }
           EOF

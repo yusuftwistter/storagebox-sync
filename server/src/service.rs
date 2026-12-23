@@ -211,6 +211,52 @@ pub fn apply_firewall_rule(
     }
 }
 
+#[cfg(windows)]
+pub fn installed_service_exe_path() -> PathBuf {
+    PathBuf::from(WINDOWS_INSTALL_DIR).join("storagebox-sync-server.exe")
+}
+
+pub fn restart_service(en: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("sc.exe")
+            .args(["stop", WINDOWS_SERVICE_NAME])
+            .output();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let st = Command::new("sc.exe")
+            .args(["start", WINDOWS_SERVICE_NAME])
+            .output()
+            .map_err(|e| format!("sc.exe start failed: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "Could not restart service (run as Administrator): {}",
+                String::from_utf8_lossy(&st.stdout).trim()
+            ));
+        }
+        Ok(if en {
+            format!("Windows Service '{WINDOWS_SERVICE_NAME}' restarted.")
+        } else {
+            format!("Windows Hizmeti '{WINDOWS_SERVICE_NAME}' yeniden başlatıldı.")
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let st = Command::new("systemctl")
+            .args(["restart", "storagebox-sync-server.service"])
+            .status()
+            .map_err(|e| format!("systemctl restart failed: {e}"))?;
+        if !st.success() {
+            return Err("systemctl restart failed (run with sudo)".into());
+        }
+        Ok(if en {
+            "systemd service restarted.".into()
+        } else {
+            "systemd servisi yeniden başlatıldı.".into()
+        })
+    }
+}
+
 pub fn query_service_status() -> ServiceStatusInfo {
     #[cfg(windows)]
     {
@@ -393,7 +439,7 @@ pub fn install_service(
             let _ = Command::new("cmd.exe")
                 .args([
                     "/C",
-                    &format!("timeout /t 2 /nobreak >nul & sc.exe start {WINDOWS_SERVICE_NAME}"),
+                    &format!("ping -n 3 127.0.0.1 >nul & sc.exe start {WINDOWS_SERVICE_NAME}"),
                 ])
                 .creation_flags(0x0800_0000)
                 .spawn();

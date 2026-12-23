@@ -21,6 +21,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::config::{self, Config, PublicConfig, RemoteConfig, SyncPair};
 use crate::service::{self, AccessUrl};
 use crate::sync::{self, Engine, LogLine, ServerEvent, Snapshot};
+use crate::updater;
 
 const SESSION_COOKIE: &str = "sbs_session";
 const LOGIN_MAX_FAILS: usize = 5;
@@ -128,6 +129,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/set_web_password", post(api_set_web_password))
         .route("/api/service_install", post(api_service_install))
         .route("/api/service_uninstall", post(api_service_uninstall))
+        .route("/api/check_server_update", post(api_check_server_update))
+        .route("/api/server_self_update", post(api_server_self_update))
         .route("/api/add_pair", post(api_add_pair))
         .route("/api/remove_pair", post(api_remove_pair))
         .route("/api/set_pair_enabled", post(api_set_pair_enabled))
@@ -586,6 +589,77 @@ async fn api_service_uninstall(
     state.engine.log(None, msg.clone());
     Ok(Json(serde_json::json!({
         "ok": true,
+        "message": msg,
+    })))
+}
+
+async fn api_check_server_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<updater::UpdateInfo>, Response> {
+    require_auth(&state, &headers)?;
+    let info = updater::check_latest()
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(info))
+}
+
+async fn api_server_self_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    require_auth(&state, &headers)?;
+    let en = state.engine.config().is_en();
+    if state.engine.is_running() {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            if en {
+                "Cannot update while a sync is running. Stop or wait for it to finish."
+            } else {
+                "Eşitleme sürerken güncelleme kurulamaz. Durdurun ya da bitmesini bekleyin."
+            },
+        ));
+    }
+    let info = updater::check_latest()
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_GATEWAY, e))?;
+    if !info.update_available {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "updated": false,
+            "version": info.current_version,
+            "message": if en { "Already up to date." } else { "Sunucu zaten güncel." },
+        })));
+    }
+    state.engine.log(
+        None,
+        format!(
+            "Self-updating Storage Box Sync Server v{} -> v{} ...",
+            info.current_version, info.latest_version
+        ),
+    );
+    let (msg, should_shutdown) = updater::apply_self_update_from_running(
+        &info,
+        &state.engine.config_dir,
+        state.engine.running_as_service,
+        en,
+    )
+    .await
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    state.engine.log(None, msg.clone());
+    if should_shutdown {
+        let eng = state.engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            eng.trigger_shutdown();
+        });
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "updated": true,
+        "version": info.latest_version,
         "message": msg,
     })))
 }

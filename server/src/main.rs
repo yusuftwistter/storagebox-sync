@@ -1,6 +1,7 @@
 mod config;
 mod service;
 mod sync;
+mod updater;
 mod watcher;
 mod web;
 
@@ -17,7 +18,10 @@ fn print_help() {
 
 Usage:
   storagebox-sync-server [run] [options]
+  storagebox-sync-server status [--config-dir <DIR>]
+  storagebox-sync-server update [--check] [--force]
   storagebox-sync-server install-service [options]
+  storagebox-sync-server restart-service
   storagebox-sync-server uninstall-service
   storagebox-sync-server set-password <PASSWORD|--clear> [--config-dir <DIR>]
   storagebox-sync-server service [--config-dir <DIR>]   (Windows SCM internal)
@@ -29,6 +33,8 @@ Options:
                           e.g. 100.64.0.0/10 (NetBird/Tailscale), LocalSubnet,
                           LocalSubnet,100.64.0.0/10, Any, or none
   --config-dir <DIR>      Override config/state directory
+  --check                 (update) Only check for updates without installing
+  --force                 (update) Reinstall even if already on latest version
   --no-browser            Do not auto-open browser on interactive Windows launch
   --version, -V           Show version
   --help, -h              Show this help",
@@ -44,6 +50,8 @@ struct CliOpts {
     config_dir: Option<PathBuf>,
     password_arg: Option<String>,
     clear_password: bool,
+    check_only: bool,
+    force_update: bool,
     no_browser: bool,
     double_clicked: bool,
 }
@@ -53,9 +61,16 @@ fn parse_cli() -> Result<CliOpts, String> {
     let double_clicked = raw_args.is_empty();
     let mut args = raw_args.into_iter().peekable();
     let cmd = match args.peek().map(String::as_str) {
-        Some("run" | "service" | "install-service" | "uninstall-service" | "set-password") => {
-            args.next().unwrap()
-        }
+        Some(
+            "run"
+            | "service"
+            | "status"
+            | "update"
+            | "install-service"
+            | "restart-service"
+            | "uninstall-service"
+            | "set-password",
+        ) => args.next().unwrap(),
         Some("-h" | "--help") => {
             print_help();
             std::process::exit(0);
@@ -75,6 +90,8 @@ fn parse_cli() -> Result<CliOpts, String> {
         config_dir: None,
         password_arg: None,
         clear_password: false,
+        check_only: false,
+        force_update: false,
         no_browser: false,
         double_clicked,
     };
@@ -106,6 +123,12 @@ fn parse_cli() -> Result<CliOpts, String> {
             }
             "--clear" => {
                 opts.clear_password = true;
+            }
+            "--check" => {
+                opts.check_only = true;
+            }
+            "--force" => {
+                opts.force_update = true;
             }
             "--no-browser" => {
                 opts.no_browser = true;
@@ -308,6 +331,7 @@ pub async fn run_server(
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let opts = match parse_cli() {
         Ok(o) => o,
         Err(e) => {
@@ -319,6 +343,54 @@ fn main() {
     let running_under_systemd = std::env::var("INVOCATION_ID").is_ok();
 
     match opts.cmd.as_str() {
+        "status" => {
+            let cfg = config::load(&config_dir);
+            let svc = service::query_service_status();
+            let rclone_bin = cfg.rclone_binary();
+            println!("Storage Box Sync Server v{}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "Service:    installed={}, running={}",
+                svc.installed, svc.running
+            );
+            println!("Listen:     http://{}:{}", cfg.bind_address, cfg.port);
+            for u in service::detect_access_urls(&cfg.bind_address, cfg.port) {
+                println!("  -> {:<18} {}", u.label, u.url);
+            }
+            println!("Firewall:   {}", cfg.firewall_scope);
+            println!(
+                "Password:   {}",
+                if cfg.password_hash.is_empty() {
+                    "not set"
+                } else {
+                    "enabled"
+                }
+            );
+            println!("Pairs:      {}", cfg.pairs.len());
+            println!("rclone:     {rclone_bin}");
+            println!("Config dir: {}", config_dir.display());
+            println!("Log file:   {}", config::log_file_path(&config_dir).display());
+        }
+        "update" => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            if let Err(e) = rt.block_on(updater::run_cli_update(opts.check_only, opts.force_update))
+            {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "restart-service" => {
+            let en = config::load(&config_dir).is_en();
+            match service::restart_service(en) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "install-service" => {
             match service::install_service(
                 &config_dir,

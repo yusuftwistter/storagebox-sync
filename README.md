@@ -82,6 +82,12 @@ Oturum açmadan (Session 0 / `systemd`) 7/24 çalışan, WebView2 gerektirmeyen,
 # Web paneli için yönetici şifresi belirleme (arayüzden de yapılabilir)
 .\storagebox-sync-server-windows-x64.exe set-password "guclu-bir-sifre"
 
+# Servisi güncelleme, durum kontrolü ve yeniden başlatma (RDP / PowerShell)
+& "C:\Program Files\StorageBoxSyncServer\storagebox-sync-server.exe" status
+& "C:\Program Files\StorageBoxSyncServer\storagebox-sync-server.exe" update --check
+& "C:\Program Files\StorageBoxSyncServer\storagebox-sync-server.exe" update
+& "C:\Program Files\StorageBoxSyncServer\storagebox-sync-server.exe" restart-service
+
 # Servisi kaldırma
 .\storagebox-sync-server-windows-x64.exe uninstall-service
 ```
@@ -93,6 +99,12 @@ chmod +x storagebox-sync-server-linux-x64
 sudo mv storagebox-sync-server-linux-x64 /usr/local/bin/storagebox-sync-server
 sudo storagebox-sync-server install-service --bind 127.0.0.1 --port 8765
 # VPN / LAN için: --bind 0.0.0.0 --port 8765
+
+# SSH üzerinden güncelleme ve servis yönetimi
+storagebox-sync-server status
+sudo storagebox-sync-server update --check
+sudo storagebox-sync-server update
+sudo storagebox-sync-server restart-service
 ```
 
 > **Ağ esnekliği:** Dinleme adresi (`127.0.0.1`, `0.0.0.0` veya özel IP), port ve panel şifresi kurulum sonrasında Web Panel → **Ayarlar** sekmesinden de değiştirilebilir. Ayarlar Windows'ta `C:\ProgramData\StorageBoxSyncServer`, Linux'ta `/etc/storagebox-sync-server` klasöründe tutulur.

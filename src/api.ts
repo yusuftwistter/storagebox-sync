@@ -153,6 +153,25 @@ export interface ServerUpdateInfo {
   tag: string;
   releaseUrl: string;
   downloadUrl: string;
+  sha256?: string | null;
+  selfUpdateSupported?: boolean;
+}
+
+interface BackendUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  tag: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  sha256?: string | null;
+}
+
+export interface ServerSelfUpdateResponse {
+  ok: boolean;
+  updated: boolean;
+  version: string;
+  message: string;
 }
 
 function compareSemver(a: string, b: string): number {
@@ -165,42 +184,104 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-/** Checks the dedicated `server-v*` release channel (independent of Desktop `v*` releases). */
+/** Checks the dedicated `server-v*` release channel via the server backend (independent of Desktop `v*` releases). */
 export async function apiCheckServerUpdate(
   currentVersion: string,
   platform: string,
 ): Promise<ServerUpdateInfo | null> {
   if (isTauri) return null;
-  const res = await fetch(
-    "https://api.github.com/repos/yusuftwistter/storagebox-sync/releases?per_page=20",
-    { headers: { Accept: "application/vnd.github+json" } },
-  );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const releases = (await res.json()) as Array<{
-    tag_name: string;
-    draft: boolean;
-    html_url: string;
-    assets?: Array<{ name: string; browser_download_url: string }>;
-  }>;
-  const latest = releases.find(
-    (r) => !r.draft && typeof r.tag_name === "string" && r.tag_name.startsWith("server-v"),
-  );
-  if (!latest) return null;
-  const latestVer = latest.tag_name.slice("server-v".length);
-  if (currentVersion && compareSemver(latestVer, currentVersion) <= 0) {
-    return null;
+  try {
+    const info = await apiInvoke<BackendUpdateInfo>("check_server_update");
+    if (!info.updateAvailable) return null;
+    return {
+      version: info.latestVersion,
+      tag: info.tag,
+      releaseUrl: info.releaseUrl,
+      downloadUrl: info.downloadUrl,
+      sha256: info.sha256 ?? null,
+      selfUpdateSupported: true,
+    };
+  } catch (err) {
+    if (isAuthRequiredError(err)) throw err;
+    // Fallback to direct GitHub query if talking to an older server without /api/check_server_update
+    const msg = String(err);
+    if (!msg.includes("404")) throw err;
+    const res = await fetch(
+      "https://api.github.com/repos/yusuftwistter/storagebox-sync/releases?per_page=20",
+      { headers: { Accept: "application/vnd.github+json" } },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const releases = (await res.json()) as Array<{
+      tag_name: string;
+      draft: boolean;
+      html_url: string;
+      assets?: Array<{ name: string; browser_download_url: string }>;
+    }>;
+    const latest = releases.find(
+      (r) => !r.draft && typeof r.tag_name === "string" && r.tag_name.startsWith("server-v"),
+    );
+    if (!latest) return null;
+    const latestVer = latest.tag_name.slice("server-v".length);
+    if (currentVersion && compareSemver(latestVer, currentVersion) <= 0) {
+      return null;
+    }
+    const wantName =
+      platform === "windows"
+        ? "storagebox-sync-server-windows-x64.exe"
+        : "storagebox-sync-server-linux-x64";
+    const asset = latest.assets?.find((a) => a.name === wantName);
+    return {
+      version: latestVer,
+      tag: latest.tag_name,
+      releaseUrl: latest.html_url,
+      downloadUrl: asset?.browser_download_url ?? latest.html_url,
+      selfUpdateSupported: false,
+    };
   }
-  const wantName =
-    platform === "windows"
-      ? "storagebox-sync-server-windows-x64.exe"
-      : "storagebox-sync-server-linux-x64";
-  const asset = latest.assets?.find((a) => a.name === wantName);
-  return {
-    version: latestVer,
-    tag: latest.tag_name,
-    releaseUrl: latest.html_url,
-    downloadUrl: asset?.browser_download_url ?? latest.html_url,
-  };
+}
+
+export async function apiRunServerSelfUpdate(): Promise<ServerSelfUpdateResponse> {
+  return apiInvoke<ServerSelfUpdateResponse>("server_self_update");
+}
+
+/** Polls `/api/health` after a self-update until the restarted server responds. */
+export async function waitForServerBackOnline(
+  expectedVersion?: string,
+  timeoutMs = 60_000,
+): Promise<boolean> {
+  const start = Date.now();
+  await new Promise((r) => setTimeout(r, 1500));
+  let sawDowntime = false;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`/api/health?_t=${Date.now()}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          version?: string;
+          uptimeSeconds?: number;
+        } | null;
+        if (data?.ok) {
+          const versionMatches = expectedVersion && data.version === expectedVersion;
+          const freshRestart =
+            sawDowntime ||
+            (typeof data.uptimeSeconds === "number" && data.uptimeSeconds < 12);
+          if (versionMatches || freshRestart) {
+            return true;
+          }
+        }
+      } else {
+        sawDowntime = true;
+      }
+    } catch {
+      sawDowntime = true;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return false;
 }
 
 export async function apiCheckUpdate() {
