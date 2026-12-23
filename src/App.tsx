@@ -24,6 +24,7 @@ import type {
   PairStatus,
   RemoteConfig,
   ResolvedLang,
+  SaveNetworkResponse,
   ServerInfo,
   Snapshot,
   SyncPair,
@@ -1139,7 +1140,7 @@ function SettingsTab({
   const [detectingRclone, setDetectingRclone] = useState(false);
   const [detectMsg, setDetectMsg] = useState<string | null>(null);
 
-  // Server-mode network & auth state
+  // Server-mode network, service & auth state
   const initBind = config.bindAddress || serverInfo?.bindAddress || "127.0.0.1";
   const [bindMode, setBindMode] = useState<"local" | "all" | "custom">(
     initBind === "127.0.0.1" ? "local" : initBind === "0.0.0.0" ? "all" : "custom",
@@ -1148,7 +1149,14 @@ function SettingsTab({
     initBind !== "127.0.0.1" && initBind !== "0.0.0.0" ? initBind : "",
   );
   const [port, setPort] = useState(config.port || serverInfo?.port || 8765);
-  const [netMsg, setNetMsg] = useState<string | null>(null);
+  const [firewallScope, setFirewallScope] = useState(
+    config.firewallScope || serverInfo?.firewallScope || "local_vpn",
+  );
+  const [netMsg, setNetMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingNet, setSavingNet] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [svcBusy, setSvcBusy] = useState(false);
+  const [svcMsg, setSvcMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [newPass, setNewPass] = useState("");
   const [passMsg, setPassMsg] = useState<string | null>(null);
 
@@ -1258,18 +1266,82 @@ function SettingsTab({
 
   async function saveNetwork() {
     setNetMsg(null);
+    setSavingNet(true);
     const bindAddress =
       bindMode === "local" ? "127.0.0.1" : bindMode === "all" ? "0.0.0.0" : customBind.trim();
-    const next = await applyConfig(
-      call<Config>("save_network", {
+    const prevPort = serverInfo?.activePort ?? port;
+    try {
+      const resp = await call<SaveNetworkResponse>("save_network", {
         bindAddress,
         port,
-      }),
-    );
-    if (next) {
-      setNetMsg(t.server.networkSavedRestart);
-      await onRefreshServerInfo();
+        firewallScope,
+      });
+      if (resp) {
+        await applyConfig(Promise.resolve(resp.config));
+        const parts = [t.server.networkAppliedNow];
+        if (resp.firewallMessage) parts.push(resp.firewallMessage);
+        setNetMsg({ ok: resp.firewallOk, text: parts.join(" ") });
+        if (resp.rebound && port !== prevPort) {
+          window.setTimeout(() => {
+            window.location.href = `${window.location.protocol}//${window.location.hostname}:${port}/`;
+          }, 900);
+        } else {
+          window.setTimeout(async () => {
+            reconnectEvents();
+            await onRefreshServerInfo();
+          }, 700);
+        }
+      }
+    } finally {
+      setSavingNet(false);
     }
+  }
+
+  async function installService() {
+    setSvcBusy(true);
+    setSvcMsg(null);
+    try {
+      const resp = await apiInvoke<{ ok: boolean; message: string; handoff?: boolean }>(
+        "service_install",
+      );
+      setSvcMsg({
+        ok: true,
+        text: resp.handoff ? t.server.serviceHandoffNote : resp.message,
+      });
+      if (resp.handoff) {
+        window.setTimeout(() => {
+          reconnectEvents();
+          onRefreshServerInfo();
+        }, 3500);
+      } else {
+        await onRefreshServerInfo();
+      }
+    } catch (err) {
+      setSvcMsg({ ok: false, text: errorText(err) });
+    } finally {
+      setSvcBusy(false);
+    }
+  }
+
+  async function uninstallService() {
+    if (!confirm(t.server.uninstallServiceConfirm)) return;
+    setSvcBusy(true);
+    setSvcMsg(null);
+    try {
+      const resp = await apiInvoke<{ ok: boolean; message: string }>("service_uninstall");
+      setSvcMsg({ ok: true, text: resp.message });
+      await onRefreshServerInfo();
+    } catch (err) {
+      setSvcMsg({ ok: false, text: errorText(err) });
+    } finally {
+      setSvcBusy(false);
+    }
+  }
+
+  function copyAccessUrl(url: string) {
+    navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedUrl(url);
+    window.setTimeout(() => setCopiedUrl(null), 1500);
   }
 
   async function savePassword() {
@@ -1413,7 +1485,14 @@ function SettingsTab({
       {!isTauri ? (
         <>
           <div className="card">
-            <h3>{t.server.networkTitle}</h3>
+            <div className="card-head">
+              <h3>{t.server.networkTitle}</h3>
+              {serverInfo && (
+                <span className="badge ok">
+                  {t.server.activeListeningLabel} {serverInfo.activeBind}:{serverInfo.activePort}
+                </span>
+              )}
+            </div>
             <p className="hint">{t.server.networkHint}</p>
             <div className="grid">
               <label>
@@ -1452,17 +1531,98 @@ function SettingsTab({
                   />
                 </label>
               )}
+              {serverInfo?.platform === "windows" && bindMode !== "local" && (
+                <label className="wide">
+                  {t.server.firewallScopeLabel}
+                  <select
+                    value={firewallScope}
+                    onChange={(e) => setFirewallScope(e.target.value)}
+                  >
+                    <option value="local_vpn">{t.server.fwLocalVpn}</option>
+                    <option value="local">{t.server.fwLocal}</option>
+                    <option value="vpn">{t.server.fwVpn}</option>
+                    <option value="any">{t.server.fwAny}</option>
+                    <option value="none">{t.server.fwNone}</option>
+                  </select>
+                </label>
+              )}
             </div>
-            {serverInfo?.configDir && (
+            {serverInfo && serverInfo.accessUrls && serverInfo.accessUrls.length > 0 && (
+              <div className="access-urls">
+                <div className="hint" style={{ marginBottom: 6 }}>
+                  {t.server.accessUrlsLabel}
+                </div>
+                {serverInfo.accessUrls.map((u) => (
+                  <div key={u.url} className="access-url-row">
+                    <span className="access-url-label">{u.label}</span>
+                    <a href={u.url} target="_blank" rel="noreferrer" className="access-url-link">
+                      {u.url}
+                    </a>
+                    <button
+                      type="button"
+                      className="ghost small-btn"
+                      onClick={() => copyAccessUrl(u.url)}
+                    >
+                      {copiedUrl === u.url ? t.server.copied : t.server.copyUrl}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="card-actions">
+              <button className="primary" disabled={savingNet} onClick={saveNetwork}>
+                {t.server.saveNetwork}
+              </button>
+              {netMsg && (
+                <span className="hint" style={{ color: netMsg.ok ? "var(--good)" : "var(--warn)" }}>
+                  {netMsg.text}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-head">
+              <h3>{t.server.serviceTitle}</h3>
+              {serverInfo && (
+                <span
+                  className={`badge ${
+                    serverInfo.runningAsService || serverInfo.serviceRunning
+                      ? "ok"
+                      : "needs_init"
+                  }`}
+                >
+                  {serverInfo.runningAsService || serverInfo.serviceRunning
+                    ? t.server.serviceActiveBadge
+                    : serverInfo.serviceInstalled
+                      ? t.server.serviceInstalledStoppedBadge
+                      : t.server.serviceForegroundBadge}
+                </span>
+              )}
+            </div>
+            <p className="hint">{t.server.serviceHint}</p>
+            {serverInfo && (
               <p className="hint">
-                {t.server.configDirLabel} <code>{serverInfo.configDir}</code>
+                {t.server.configDirLabel} <code>{serverInfo.configDir}</code> ·{" "}
+                {t.server.uptimeLabel} {Math.floor(serverInfo.uptimeSeconds / 60)} dk
               </p>
             )}
             <div className="card-actions">
-              <button className="primary" onClick={saveNetwork}>
-                {t.server.saveNetwork}
-              </button>
-              {netMsg && <span className="hint">{netMsg}</span>}
+              {(!serverInfo?.serviceInstalled || !serverInfo.runningAsService) && (
+                <button className="primary" disabled={svcBusy} onClick={installService}>
+                  {svcBusy ? t.server.installingService : t.server.installServiceBtn}
+                </button>
+              )}
+              {serverInfo?.serviceInstalled && (
+                <button className="danger ghost" disabled={svcBusy} onClick={uninstallService}>
+                  {t.server.uninstallServiceBtn}
+                </button>
+              )}
+              {svcMsg && (
+                <span className="hint" style={{ color: svcMsg.ok ? "var(--good)" : "var(--bad)" }}>
+                  {svcMsg.text}
+                </span>
+              )}
             </div>
           </div>
 
@@ -1568,6 +1728,11 @@ function LogsTab({
           onChange={(e) => setFilter(e.target.value)}
           placeholder={t.logs.searchPlaceholder}
         />
+        {!isTauri && (
+          <a className="btn-link" href="/api/download_log" download="storagebox-sync-server.log">
+            {t.server.downloadLog}
+          </a>
+        )}
         <button onClick={onClear}>{t.logs.clear}</button>
       </div>
       <div className="logs">

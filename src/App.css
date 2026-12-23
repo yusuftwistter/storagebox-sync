@@ -521,11 +521,56 @@ button.danger { color: var(--bad); }
   border-radius: 6px;
   padding: 8px 14px;
   font: inherit;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  white-space: nowrap;
+}
+.btn-link:hover {
+  background: #2f2f2f;
 }
 .btn-link.primary {
   background: var(--accent);
+  border-color: var(--accent);
   color: #fff;
 }
 .btn-link.primary:hover {
   background: var(--accent-hover);
+}
+
+.access-urls {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+
+.access-url-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+.access-url-label {
+  color: var(--muted);
+  min-width: 140px;
+}
+
+.access-url-link {
+  color: var(--busy);
+  font-family: ui-monospace, "JetBrains Mono", monospace;
+  text-decoration: none;
+  flex: 1;
+  word-break: break-all;
+}
+.access-url-link:hover {
+  text-decoration: underline;
+}
+
+.small-btn {
+  padding: 4px 9px;
+  font-size: 11px;
 }

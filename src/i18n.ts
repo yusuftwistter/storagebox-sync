@@ -215,6 +215,29 @@ export interface Strings {
     portLabel: string;
     saveNetwork: string;
     networkSavedRestart: string;
+    networkAppliedNow: string;
+    firewallScopeLabel: string;
+    fwLocalVpn: string;
+    fwLocal: string;
+    fwVpn: string;
+    fwAny: string;
+    fwNone: string;
+    activeListeningLabel: string;
+    accessUrlsLabel: string;
+    copyUrl: string;
+    copied: string;
+    serviceTitle: string;
+    serviceActiveBadge: string;
+    serviceForegroundBadge: string;
+    serviceInstalledStoppedBadge: string;
+    serviceHint: string;
+    installServiceBtn: string;
+    installingService: string;
+    uninstallServiceBtn: string;
+    uninstallServiceConfirm: string;
+    serviceHandoffNote: string;
+    uptimeLabel: string;
+    downloadLog: string;
     authTitle: string;
     authEnabledHint: string;
     authDisabledHint: string;
@@ -413,8 +436,32 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       bindCustom: "Özel IP adresi",
       bindIpLabel: "Dinleme IP adresi",
       portLabel: "Port",
-      saveNetwork: "Ağ ayarını kaydet",
+      saveNetwork: "Kaydet ve hemen uygula",
       networkSavedRestart: "Kaydedildi ✓ Değişikliğin etkili olması için servisi yeniden başlat.",
+      networkAppliedNow: "Ağ ayarı anında uygulandı ✓",
+      firewallScopeLabel: "Windows Güvenlik Duvarı izni",
+      fwLocalVpn: "Yerel ağ + VPN / NetBird (önerilen)",
+      fwLocal: "Yalnızca Yerel ağ (LocalSubnet)",
+      fwVpn: "Yalnızca VPN / NetBird (100.64.0.0/10)",
+      fwAny: "Tüm IP adresleri (Any)",
+      fwNone: "Elle yönet (Firewall kuralı ekleme)",
+      activeListeningLabel: "Aktif dinleme:",
+      accessUrlsLabel: "Erişim adresleri:",
+      copyUrl: "Kopyala",
+      copied: "Kopyalandı ✓",
+      serviceTitle: "Arka Plan Servisi (Oturumsuz 7/24)",
+      serviceActiveBadge: "Servis aktif (7/24)",
+      serviceForegroundBadge: "Ön planda çalışıyor (Servis kurulu değil)",
+      serviceInstalledStoppedBadge: "Servis kurulu (durmuş)",
+      serviceHint:
+        "Windows Hizmeti (Session 0) veya Linux systemd olarak kurduğunuzda sunucu yeniden başlasa ve kimse oturum açmasa bile arka planda 7/24 çalışır.",
+      installServiceBtn: "Servis olarak kur ve başlat",
+      installingService: "Kuruluyor…",
+      uninstallServiceBtn: "Servisi kaldır",
+      uninstallServiceConfirm: "Arka plan servisi kaldırılsın mı?",
+      serviceHandoffNote: "Servis kuruldu, arka plan servisine geçiliyor — sayfa birkaç saniye içinde otomatik bağlanacak…",
+      uptimeLabel: "Çalışma süresi:",
+      downloadLog: "Log indir",
       authTitle: "Panel Güvenliği (Şifre)",
       authEnabledHint: "Web paneli şifre ile korunuyor. Yeni şifre belirleyebilir veya korumayı kaldırabilirsin.",
       authDisabledHint: "Şu an şifre koruması kapalı. NetBird veya LAN üzerinden erişiyorsan şifre belirlemen önerilir.",
@@ -611,8 +658,32 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       bindCustom: "Custom IP address",
       bindIpLabel: "Bind IP address",
       portLabel: "Port",
-      saveNetwork: "Save network settings",
+      saveNetwork: "Save & apply now",
       networkSavedRestart: "Saved ✓ Restart the service for the new address/port to take effect.",
+      networkAppliedNow: "Network settings applied immediately ✓",
+      firewallScopeLabel: "Windows Firewall rule",
+      fwLocalVpn: "LAN + VPN / NetBird (recommended)",
+      fwLocal: "LAN only (LocalSubnet)",
+      fwVpn: "VPN / NetBird only (100.64.0.0/10)",
+      fwAny: "Any IP address (Any)",
+      fwNone: "Manual (do not add firewall rule)",
+      activeListeningLabel: "Active listener:",
+      accessUrlsLabel: "Access URLs:",
+      copyUrl: "Copy",
+      copied: "Copied ✓",
+      serviceTitle: "Background Service (Headless 24/7)",
+      serviceActiveBadge: "Service running (24/7)",
+      serviceForegroundBadge: "Running in foreground (not installed as service)",
+      serviceInstalledStoppedBadge: "Service installed (stopped)",
+      serviceHint:
+        "Installing as a Windows Service (Session 0) or Linux systemd unit keeps sync running 24/7 across reboots without any user logged in.",
+      installServiceBtn: "Install & start service",
+      installingService: "Installing…",
+      uninstallServiceBtn: "Uninstall service",
+      uninstallServiceConfirm: "Uninstall the background service?",
+      serviceHandoffNote: "Service installed, handing off to background service — reconnecting shortly…",
+      uptimeLabel: "Uptime:",
+      downloadLog: "Download log",
       authTitle: "Panel Security (Password)",
       authEnabledHint: "Web panel is protected by a password. You can change or remove it below.",
       authDisabledHint: "Password protection is currently off. Setting a password is recommended when exposing over NetBird or LAN.",

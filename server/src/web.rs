@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -19,9 +19,12 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::config::{self, Config, PublicConfig, RemoteConfig, SyncPair};
+use crate::service::{self, AccessUrl};
 use crate::sync::{self, Engine, LogLine, ServerEvent, Snapshot};
 
 const SESSION_COOKIE: &str = "sbs_session";
+const LOGIN_MAX_FAILS: usize = 5;
+const LOGIN_WINDOW_SECS: u64 = 60;
 
 #[derive(RustEmbed)]
 #[folder = "../dist"]
@@ -29,49 +32,55 @@ struct FrontendAssets;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
-    sessions: Mutex<HashSet<String>>,
+    login_failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
 }
 
 impl AppState {
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
-            sessions: Mutex::new(HashSet::new()),
+            login_failures: Mutex::new(HashMap::new()),
         }
     }
 
-    fn auth_enabled(&self) -> bool {
-        !self.engine.config().password_hash.is_empty()
-    }
-
     fn is_authenticated(&self, headers: &HeaderMap) -> bool {
-        if !self.auth_enabled() {
+        let cfg = self.engine.config();
+        if cfg.password_hash.is_empty() {
             return true;
         }
         let Some(token) = extract_cookie(headers, SESSION_COOKIE) else {
             return false;
         };
-        self.sessions.lock().unwrap().contains(&token)
+        config::verify_session(&cfg.session_secret, &cfg.password_hash, &token)
     }
 
-    fn create_session(&self) -> String {
-        let token = config::random_token();
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions.len() > 64 {
-            sessions.clear();
+    fn create_session_cookie(&self) -> String {
+        let cfg = self.engine.config();
+        let token = config::sign_session(&cfg.session_secret, &cfg.password_hash);
+        format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000")
+    }
+
+    fn is_rate_limited(&self, ip: IpAddr) -> bool {
+        let mut map = self.login_failures.lock().unwrap();
+        let cutoff = Instant::now() - Duration::from_secs(LOGIN_WINDOW_SECS);
+        if let Some(list) = map.get_mut(&ip) {
+            list.retain(|&t| t > cutoff);
+            list.len() >= LOGIN_MAX_FAILS
+        } else {
+            false
         }
-        sessions.insert(token.clone());
-        token
     }
 
-    fn clear_session(&self, headers: &HeaderMap) {
-        if let Some(token) = extract_cookie(headers, SESSION_COOKIE) {
-            self.sessions.lock().unwrap().remove(&token);
-        }
+    fn record_login_failure(&self, ip: IpAddr) {
+        let mut map = self.login_failures.lock().unwrap();
+        let cutoff = Instant::now() - Duration::from_secs(LOGIN_WINDOW_SECS);
+        let list = map.entry(ip).or_default();
+        list.retain(|&t| t > cutoff);
+        list.push(Instant::now());
     }
 
-    fn clear_all_sessions(&self) {
-        self.sessions.lock().unwrap().clear();
+    fn clear_login_failures(&self, ip: IpAddr) {
+        self.login_failures.lock().unwrap().remove(&ip);
     }
 }
 
@@ -105,6 +114,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/events", get(api_events))
+        .route("/api/download_log", get(api_download_log))
         .route("/api/server_info", post(api_server_info))
         .route("/api/auth_login", post(api_auth_login))
         .route("/api/auth_logout", post(api_auth_logout))
@@ -116,6 +126,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/save_language", post(api_save_language))
         .route("/api/save_network", post(api_save_network))
         .route("/api/set_web_password", post(api_set_web_password))
+        .route("/api/service_install", post(api_service_install))
+        .route("/api/service_uninstall", post(api_service_uninstall))
         .route("/api/add_pair", post(api_add_pair))
         .route("/api/remove_pair", post(api_remove_pair))
         .route("/api/set_pair_enabled", post(api_set_pair_enabled))
@@ -149,11 +161,34 @@ async fn serve_static(uri: Uri) -> Response {
     }
 }
 
-async fn api_health() -> impl IntoResponse {
+async fn api_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (bind, port) = state.engine.active_address();
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "listening": format!("{bind}:{port}"),
+        "uptimeSeconds": state.engine.started_at.elapsed().as_secs(),
     }))
+}
+
+async fn api_download_log(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    require_auth(&state, &headers)?;
+    let path = config::log_file_path(&state.engine.config_dir);
+    let data = std::fs::read(&path).unwrap_or_default();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"storagebox-sync-server.log\"",
+            ),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 #[derive(Serialize)]
@@ -163,11 +198,20 @@ struct ServerInfo {
     platform: String,
     bind_address: String,
     port: u16,
+    active_bind: String,
+    active_port: u16,
+    firewall_scope: String,
+    access_urls: Vec<AccessUrl>,
     config_dir: String,
+    exe_path: String,
     auth_enabled: bool,
     authenticated: bool,
     is_local_client: bool,
     needs_restart: bool,
+    service_installed: bool,
+    service_running: bool,
+    running_as_service: bool,
+    uptime_seconds: u64,
 }
 
 async fn api_server_info(
@@ -176,23 +220,38 @@ async fn api_server_info(
     headers: HeaderMap,
 ) -> Json<ServerInfo> {
     let cfg = state.engine.config();
+    let (active_bind, active_port) = state.engine.active_address();
     let auth_enabled = !cfg.password_hash.is_empty();
     let authenticated = state.is_authenticated(&headers);
     let is_local_client = addr.ip().is_loopback()
         && !headers.contains_key("x-forwarded-for")
         && !headers.contains_key("x-real-ip");
-    let needs_restart =
-        cfg.bind_address != state.engine.started_bind || cfg.port != state.engine.started_port;
+    let needs_restart = cfg.bind_address != active_bind || cfg.port != active_port;
+    let svc = service::query_service_status();
+    let access_urls = service::detect_access_urls(&active_bind, active_port);
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     Json(ServerInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         bind_address: cfg.bind_address,
         port: cfg.port,
+        active_bind,
+        active_port,
+        firewall_scope: cfg.firewall_scope,
+        access_urls,
         config_dir: state.engine.config_dir.to_string_lossy().into_owned(),
+        exe_path,
         auth_enabled,
         authenticated,
         is_local_client,
         needs_restart,
+        service_installed: svc.installed,
+        service_running: svc.running,
+        running_as_service: state.engine.running_as_service,
+        uptime_seconds: state.engine.started_at.elapsed().as_secs(),
     })
 }
 
@@ -203,15 +262,24 @@ struct LoginReq {
 
 async fn api_auth_login(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<LoginReq>,
 ) -> Response {
+    let ip = addr.ip();
+    if state.is_rate_limited(ip) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed attempts. Try again in 1 minute.",
+        );
+    }
     let cfg = state.engine.config();
     if !cfg.password_hash.is_empty() && !config::verify_password(&cfg.password_hash, &req.password)
     {
+        state.record_login_failure(ip);
         return api_error(StatusCode::UNAUTHORIZED, "Invalid password");
     }
-    let token = state.create_session();
-    let cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
+    state.clear_login_failures(ip);
+    let cookie = state.create_session_cookie();
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, val);
@@ -219,11 +287,7 @@ async fn api_auth_login(
     (headers, Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
-async fn api_auth_logout(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    state.clear_session(&headers);
+async fn api_auth_logout() -> Response {
     let cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
     let mut out_headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -410,16 +474,27 @@ async fn api_save_language(
 struct SaveNetworkReq {
     bind_address: String,
     port: u16,
+    firewall_scope: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveNetworkResp {
+    config: PublicConfig,
+    rebound: bool,
+    firewall_ok: bool,
+    firewall_message: String,
+    access_urls: Vec<AccessUrl>,
 }
 
 async fn api_save_network(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<SaveNetworkReq>,
-) -> Result<Json<PublicConfig>, Response> {
+) -> Result<Json<SaveNetworkResp>, Response> {
     require_auth(&state, &headers)?;
     let en = state.engine.config().is_en();
-    let bind = req.bind_address.trim();
+    let bind = req.bind_address.trim().to_string();
     if bind.parse::<IpAddr>().is_err() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -433,12 +508,86 @@ async fn api_save_network(
     if req.port == 0 {
         return Err(api_error(StatusCode::BAD_REQUEST, "Port 1..65535"));
     }
+
+    let scope = req
+        .firewall_scope
+        .as_deref()
+        .map(config::normalize_firewall_scope)
+        .unwrap_or_else(|| state.engine.config().firewall_scope);
+
+    let (prev_bind, prev_port) = state.engine.active_address();
+    let need_rebind = prev_bind != bind || prev_port != req.port;
+
     let updated = update_config(&state.engine, |c| {
-        c.bind_address = bind.to_string();
+        c.bind_address = bind.clone();
         c.port = req.port;
+        c.firewall_scope = scope.clone();
     })
     .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(updated))
+
+    let (firewall_ok, firewall_message) =
+        match service::apply_firewall_rule(&bind, req.port, &scope, en) {
+            Ok(msg) => (true, msg),
+            Err(err) => (false, err),
+        };
+    state.engine.log(None, firewall_message.clone());
+
+    if need_rebind {
+        let eng = state.engine.clone();
+        tokio::spawn(async move {
+            // Give the HTTP response a brief moment to flush to the browser before rebinding.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            eng.trigger_rebind();
+        });
+    }
+
+    let access_urls = service::detect_access_urls(&bind, req.port);
+    Ok(Json(SaveNetworkResp {
+        config: updated,
+        rebound: need_rebind,
+        firewall_ok,
+        firewall_message,
+        access_urls,
+    }))
+}
+
+async fn api_service_install(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    require_auth(&state, &headers)?;
+    let defer_start = !state.engine.running_as_service;
+    let msg = service::install_service(&state.engine.config_dir, None, None, None, defer_start)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    state.engine.log(None, msg.clone());
+
+    if defer_start {
+        let eng = state.engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            eng.trigger_shutdown();
+        });
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": msg,
+        "handoff": defer_start,
+    })))
+}
+
+async fn api_service_uninstall(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    require_auth(&state, &headers)?;
+    let en = state.engine.config().is_en();
+    let msg = service::uninstall_service(en)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    state.engine.log(None, msg.clone());
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": msg,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -471,12 +620,9 @@ async fn api_set_web_password(
     };
     update_config(&state.engine, |c| c.password_hash = hash)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state.clear_all_sessions();
     let mut out_headers = HeaderMap::new();
     if !trimmed.is_empty() {
-        // Keep the current browser signed in with a fresh session.
-        let token = state.create_session();
-        let cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/");
+        let cookie = state.create_session_cookie();
         if let Ok(val) = HeaderValue::from_str(&cookie) {
             out_headers.insert(header::SET_COOKIE, val);
         }

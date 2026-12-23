@@ -40,7 +40,14 @@ export interface Config {
   extraExcludes: string[];
   bindAddress?: string;
   port?: number;
+  firewallScope?: string;
   hasPassword?: boolean;
+}
+
+export interface AccessUrl {
+  kind: "local" | "lan" | "vpn" | "other" | string;
+  label: string;
+  url: string;
 }
 
 export interface ServerInfo {
@@ -48,11 +55,28 @@ export interface ServerInfo {
   platform: string;
   bindAddress: string;
   port: number;
+  activeBind: string;
+  activePort: number;
+  firewallScope: string;
+  accessUrls: AccessUrl[];
   configDir: string;
+  exePath: string;
   authEnabled: boolean;
   authenticated: boolean;
   isLocalClient: boolean;
   needsRestart: boolean;
+  serviceInstalled: boolean;
+  serviceRunning: boolean;
+  runningAsService: boolean;
+  uptimeSeconds: number;
+}
+
+export interface SaveNetworkResponse {
+  config: Config;
+  rebound: boolean;
+  firewallOk: boolean;
+  firewallMessage: string;
+  accessUrls: AccessUrl[];
 }
 
 export interface FsEntry {

@@ -114,15 +114,17 @@ pub struct Engine {
     cancelled: AtomicBool,
     cancel_notify: Arc<Notify>,
     pub events: broadcast::Sender<ServerEvent>,
-    pub started_bind: String,
-    pub started_port: u16,
+    pub active_listen: Mutex<(String, u16)>,
+    pub rebind_notify: Arc<Notify>,
+    pub shutdown_notify: Arc<Notify>,
+    pub started_at: Instant,
+    pub running_as_service: bool,
 }
 
 impl Engine {
-    pub fn new(config_dir: PathBuf, config: Config) -> Self {
+    pub fn new(config_dir: PathBuf, config: Config, running_as_service: bool) -> Self {
         let (tx, _) = broadcast::channel(256);
-        let started_bind = config.bind_address.clone();
-        let started_port = config.port;
+        let active_listen = (config.bind_address.clone(), config.port);
         Self {
             config_dir,
             config: Mutex::new(config),
@@ -135,9 +137,28 @@ impl Engine {
             cancelled: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             events: tx,
-            started_bind,
-            started_port,
+            active_listen: Mutex::new(active_listen),
+            rebind_notify: Arc::new(Notify::new()),
+            shutdown_notify: Arc::new(Notify::new()),
+            started_at: Instant::now(),
+            running_as_service,
         }
+    }
+
+    pub fn active_address(&self) -> (String, u16) {
+        self.active_listen.lock().unwrap().clone()
+    }
+
+    pub fn set_active_address(&self, bind: String, port: u16) {
+        *self.active_listen.lock().unwrap() = (bind, port);
+    }
+
+    pub fn trigger_rebind(&self) {
+        self.rebind_notify.notify_waiters();
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.shutdown_notify.notify_waiters();
     }
 
     pub fn config(&self) -> Config {

@@ -7,6 +7,7 @@ mod web;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
 
@@ -25,8 +26,10 @@ Options:
   --bind <IP>             Bind IP (default: 127.0.0.1; use 0.0.0.0 for NetBird/VPN/LAN)
   --port <PORT>           HTTP port (default: 8765)
   --firewall-cidr <CIDR>  (Windows install-service) Allow inbound TCP port for CIDR
-                          e.g. 100.64.0.0/10 (NetBird/Tailscale), LocalSubnet, or none
+                          e.g. 100.64.0.0/10 (NetBird/Tailscale), LocalSubnet,
+                          LocalSubnet,100.64.0.0/10, Any, or none
   --config-dir <DIR>      Override config/state directory
+  --no-browser            Do not auto-open browser on interactive Windows launch
   --version, -V           Show version
   --help, -h              Show this help",
         env!("CARGO_PKG_VERSION")
@@ -41,10 +44,14 @@ struct CliOpts {
     config_dir: Option<PathBuf>,
     password_arg: Option<String>,
     clear_password: bool,
+    no_browser: bool,
+    double_clicked: bool,
 }
 
 fn parse_cli() -> Result<CliOpts, String> {
-    let mut args = std::env::args().skip(1).peekable();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let double_clicked = raw_args.is_empty();
+    let mut args = raw_args.into_iter().peekable();
     let cmd = match args.peek().map(String::as_str) {
         Some("run" | "service" | "install-service" | "uninstall-service" | "set-password") => {
             args.next().unwrap()
@@ -68,6 +75,8 @@ fn parse_cli() -> Result<CliOpts, String> {
         config_dir: None,
         password_arg: None,
         clear_password: false,
+        no_browser: false,
+        double_clicked,
     };
 
     while let Some(arg) = args.next() {
@@ -98,6 +107,9 @@ fn parse_cli() -> Result<CliOpts, String> {
             "--clear" => {
                 opts.clear_password = true;
             }
+            "--no-browser" => {
+                opts.no_browser = true;
+            }
             other if !other.starts_with('-') && opts.cmd == "set-password" => {
                 opts.password_arg = Some(other.to_string());
             }
@@ -107,11 +119,29 @@ fn parse_cli() -> Result<CliOpts, String> {
     Ok(opts)
 }
 
+#[cfg(windows)]
+fn maybe_open_browser(port: u16) {
+    if std::env::var("SSH_CONNECTION").is_ok() || std::env::var("SSH_CLIENT").is_ok() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let url = format!("http://127.0.0.1:{port}");
+    let _ = std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", &url])
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn maybe_open_browser(_port: u16) {}
+
 pub async fn run_server(
     config_dir: PathBuf,
     bind_override: Option<String>,
     port_override: Option<u16>,
     external_shutdown: Option<Arc<Notify>>,
+    running_as_service: bool,
+    auto_open_browser: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
     let mut cfg = config::load(&config_dir);
@@ -121,49 +151,160 @@ pub async fn run_server(
     if let Some(p) = port_override {
         cfg.port = p;
     }
-    let addr: SocketAddr = format!("{}:{}", cfg.bind_address, cfg.port)
-        .parse()
-        .map_err(|e| format!("Invalid bind address '{}:{}': {e}", cfg.bind_address, cfg.port))?;
+    // Persist initial defaults (e.g. generated session_secret) cleanly on first boot.
+    let _ = config::save(&config_dir, &cfg);
 
-    let engine = Arc::new(sync::Engine::new(config_dir.clone(), cfg));
-    engine.log(
-        None,
-        format!(
-            "Storage Box Sync Server v{} started on http://{}",
-            env!("CARGO_PKG_VERSION"),
-            addr
-        ),
-    );
+    let engine = Arc::new(sync::Engine::new(
+        config_dir.clone(),
+        cfg,
+        running_as_service,
+    ));
     sync::start_log_flusher(engine.clone());
     sync::start_scheduler(engine.clone());
     watcher::start_watcher(engine.clone());
 
     let state = Arc::new(web::AppState::new(engine.clone()));
-    let router = web::build_router(state);
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
-    println!("Storage Box Sync Server listening on http://{addr}");
-    println!("Config directory: {}", config_dir.display());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_notify = engine.shutdown_notify.clone();
 
-    let engine_for_shutdown = engine.clone();
-    let shutdown_fut = async move {
-        if let Some(notify) = external_shutdown {
-            notify.notified().await;
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
+    // Forward Ctrl+C or Windows SCM shutdown into the shared shutdown signal.
+    {
+        let stop_flag_c = stop_flag.clone();
+        let stop_notify_c = stop_notify.clone();
+        tokio::spawn(async move {
+            if let Some(ext) = external_shutdown {
+                ext.notified().await;
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            stop_flag_c.store(true, Ordering::SeqCst);
+            stop_notify_c.notify_waiters();
+        });
+    }
+
+    let mut last_working: Option<(String, u16)> = None;
+    let mut opened_browser = false;
+
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
         }
-        let _ = sync::cancel_current(&engine_for_shutdown);
-    };
 
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_fut)
-    .await
-    .map_err(|e| format!("HTTP server error: {e}"))
+        let cfg = engine.config();
+        let desired = (cfg.bind_address.clone(), cfg.port);
+        let desired_addr: Result<SocketAddr, _> = format!("{}:{}", desired.0, desired.1).parse();
+
+        let (listener, active_bind, active_port) = match desired_addr {
+            Ok(addr) => match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => (l, desired.0.clone(), desired.1),
+                Err(bind_err) => {
+                    engine.log(
+                        None,
+                        format!("Failed to bind http://{addr}: {bind_err}"),
+                    );
+                    if let Some((fb_bind, fb_port)) = last_working.clone() {
+                        let fb_addr: SocketAddr = format!("{fb_bind}:{fb_port}")
+                            .parse()
+                            .map_err(|e| format!("Fallback address error: {e}"))?;
+                        let l = tokio::net::TcpListener::bind(fb_addr)
+                            .await
+                            .map_err(|e| format!("Failed to bind fallback {fb_addr}: {e}"))?;
+                        engine.log(
+                            None,
+                            format!("Reverted listener to http://{fb_addr}"),
+                        );
+                        (l, fb_bind, fb_port)
+                    } else {
+                        return Err(format!("Failed to bind http://{addr}: {bind_err}"));
+                    }
+                }
+            },
+            Err(parse_err) => {
+                if let Some((fb_bind, fb_port)) = last_working.clone() {
+                    let fb_addr: SocketAddr = format!("{fb_bind}:{fb_port}")
+                        .parse()
+                        .map_err(|e| format!("Fallback address error: {e}"))?;
+                    let l = tokio::net::TcpListener::bind(fb_addr)
+                        .await
+                        .map_err(|e| format!("Failed to bind fallback {fb_addr}: {e}"))?;
+                    (l, fb_bind, fb_port)
+                } else {
+                    return Err(format!("Invalid bind address: {parse_err}"));
+                }
+            }
+        };
+
+        last_working = Some((active_bind.clone(), active_port));
+        engine.set_active_address(active_bind.clone(), active_port);
+        engine.log(
+            None,
+            format!(
+                "Storage Box Sync Server v{} listening on http://{}:{}",
+                env!("CARGO_PKG_VERSION"),
+                active_bind,
+                active_port
+            ),
+        );
+
+        if !running_as_service {
+            println!("====================================================");
+            println!(
+                " Storage Box Sync Server v{}",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!(" Listening: http://{active_bind}:{active_port}");
+            for u in service::detect_access_urls(&active_bind, active_port) {
+                println!("   -> {:<18} {}", u.label, u.url);
+            }
+            println!(" Config dir: {}", config_dir.display());
+            println!("====================================================");
+        }
+
+        if auto_open_browser && !opened_browser {
+            opened_browser = true;
+            maybe_open_browser(active_port);
+        }
+
+        let router = web::build_router(state.clone());
+        let rebind_notify = engine.rebind_notify.clone();
+        let stop_notify_loop = stop_notify.clone();
+        let stop_flag_loop = stop_flag.clone();
+        let mut did_rebind = false;
+        let rebind_flag = Arc::new(AtomicBool::new(false));
+        let rebind_flag_c = rebind_flag.clone();
+
+        let graceful = async move {
+            tokio::select! {
+                _ = rebind_notify.notified() => {
+                    rebind_flag_c.store(true, Ordering::SeqCst);
+                }
+                _ = stop_notify_loop.notified() => {
+                    stop_flag_loop.store(true, Ordering::SeqCst);
+                }
+            }
+        };
+
+        if let Err(err) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(graceful)
+        .await
+        {
+            engine.log(None, format!("HTTP server error: {err}"));
+        }
+
+        if rebind_flag.load(Ordering::SeqCst) && !stop_flag.load(Ordering::SeqCst) {
+            did_rebind = true;
+        }
+        if !did_rebind {
+            break;
+        }
+    }
+
+    let _ = sync::cancel_current(&engine);
+    Ok(())
 }
 
 fn main() {
@@ -175,23 +316,32 @@ fn main() {
         }
     };
     let config_dir = opts.config_dir.unwrap_or_else(config::default_config_dir);
+    let running_under_systemd = std::env::var("INVOCATION_ID").is_ok();
 
     match opts.cmd.as_str() {
         "install-service" => {
-            if let Err(e) = service::install_service(
+            match service::install_service(
                 &config_dir,
                 opts.bind,
                 opts.port,
                 opts.firewall_cidr,
+                false,
             ) {
-                eprintln!("Error: {e}");
-                std::process::exit(1);
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         "uninstall-service" => {
-            if let Err(e) = service::uninstall_service() {
-                eprintln!("Error: {e}");
-                std::process::exit(1);
+            let en = config::load(&config_dir).is_en();
+            match service::uninstall_service(en) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         "set-password" => {
@@ -238,7 +388,15 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            if let Err(e) = rt.block_on(run_server(config_dir, opts.bind, opts.port, None)) {
+            let auto_open = opts.double_clicked && !opts.no_browser && !running_under_systemd;
+            if let Err(e) = rt.block_on(run_server(
+                config_dir,
+                opts.bind,
+                opts.port,
+                None,
+                running_under_systemd,
+                auto_open,
+            )) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }

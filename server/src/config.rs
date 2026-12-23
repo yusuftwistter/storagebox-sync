@@ -66,7 +66,11 @@ pub struct Config {
     pub extra_excludes: Vec<String>,
     pub bind_address: String,
     pub port: u16,
+    /// Windows Firewall inbound rule scope: "none" | "local" | "vpn" | "local_vpn" | "any".
+    pub firewall_scope: String,
     pub password_hash: String,
+    /// Per-installation secret for signing session cookies across restarts.
+    pub session_secret: String,
 }
 
 impl Default for Config {
@@ -83,12 +87,14 @@ impl Default for Config {
             extra_excludes: Vec::new(),
             bind_address: "127.0.0.1".into(),
             port: 8765,
+            firewall_scope: "local_vpn".into(),
             password_hash: String::new(),
+            session_secret: random_token(),
         }
     }
 }
 
-/// Safe view of Config returned over HTTP (never includes `password_hash`).
+/// Safe view of Config returned over HTTP (never includes secrets).
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicConfig {
@@ -103,6 +109,7 @@ pub struct PublicConfig {
     pub extra_excludes: Vec<String>,
     pub bind_address: String,
     pub port: u16,
+    pub firewall_scope: String,
     pub has_password: bool,
 }
 
@@ -120,6 +127,7 @@ impl Config {
             extra_excludes: self.extra_excludes.clone(),
             bind_address: self.bind_address.clone(),
             port: self.port,
+            firewall_scope: self.firewall_scope.clone(),
             has_password: !self.password_hash.is_empty(),
         }
     }
@@ -152,6 +160,27 @@ impl Config {
 
     pub fn is_en(&self) -> bool {
         self.effective_lang() == "en"
+    }
+}
+
+pub fn normalize_firewall_scope(scope: &str) -> String {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "none" | "manual" => "none".into(),
+        "local" | "lan" | "localsubnet" => "local".into(),
+        "vpn" | "netbird" | "tailscale" => "vpn".into(),
+        "local_vpn" | "lan_vpn" | "both" => "local_vpn".into(),
+        "any" | "all" => "any".into(),
+        _ => "local_vpn".into(),
+    }
+}
+
+pub fn firewall_scope_to_remoteip(scope: &str) -> Option<&'static str> {
+    match normalize_firewall_scope(scope).as_str() {
+        "local" => Some("LocalSubnet"),
+        "vpn" => Some("100.64.0.0/10"),
+        "local_vpn" => Some("LocalSubnet,100.64.0.0/10"),
+        "any" => Some("Any"),
+        _ => None,
     }
 }
 
@@ -270,7 +299,6 @@ pub fn detect_rclone_binary() -> Option<String> {
             candidates.push(home.join("scoop").join("shims").join(exe_name));
             local_roots.push(home.join("AppData").join("Local"));
         }
-        // In Windows Session 0 (LocalSystem), also scan user profiles for WinGet/Scoop installs.
         if let Ok(users) = std::fs::read_dir(r"C:\Users") {
             for u in users.flatten() {
                 let p = u.path();
@@ -335,6 +363,10 @@ pub fn load(config_dir: &Path) -> Config {
             }
             if cfg.port == 0 {
                 cfg.port = 8765;
+            }
+            cfg.firewall_scope = normalize_firewall_scope(&cfg.firewall_scope);
+            if cfg.session_secret.trim().is_empty() {
+                cfg.session_secret = random_token();
             }
             cfg
         }
@@ -446,7 +478,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-/// Computes an iterated salted SHA-256 hash (`sha256$<salt_hex>$<digest_hex>`).
 pub fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -466,6 +497,17 @@ fn stretch_hash(salt_hex: &str, password: &str) -> String {
     hex_encode(&cur)
 }
 
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn verify_password(stored: &str, candidate: &str) -> bool {
     let mut parts = stored.split('$');
     let Some("sha256") = parts.next() else {
@@ -478,15 +520,39 @@ pub fn verify_password(stored: &str, candidate: &str) -> bool {
         return false;
     };
     let actual = stretch_hash(salt_hex, candidate);
-    if actual.len() != expected.len() {
+    constant_time_eq(&actual, expected)
+}
+
+/// Signs a stateless session cookie (`<nonce>.<sig>`) bound to `session_secret` + `password_hash`.
+/// Survives hot-rebinds and service restarts, and invalidates automatically when password changes.
+pub fn sign_session(session_secret: &str, password_hash: &str) -> String {
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let nonce_hex = hex_encode(&nonce);
+    let sig = session_sig(session_secret, password_hash, &nonce_hex);
+    format!("{nonce_hex}.{sig}")
+}
+
+pub fn verify_session(session_secret: &str, password_hash: &str, cookie_val: &str) -> bool {
+    let Some((nonce_hex, sig)) = cookie_val.split_once('.') else {
+        return false;
+    };
+    if nonce_hex.len() != 32 || sig.len() != 64 {
         return false;
     }
-    // Constant-time comparison.
-    let mut diff = 0u8;
-    for (a, b) in actual.bytes().zip(expected.bytes()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    let expected = session_sig(session_secret, password_hash, nonce_hex);
+    constant_time_eq(&expected, sig)
+}
+
+fn session_sig(session_secret: &str, password_hash: &str, nonce_hex: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"sbs-session-v1:");
+    h.update(session_secret.as_bytes());
+    h.update(b":");
+    h.update(password_hash.as_bytes());
+    h.update(b":");
+    h.update(nonce_hex.as_bytes());
+    hex_encode(&h.finalize())
 }
 
 pub fn random_token() -> String {
@@ -507,10 +573,33 @@ mod tests {
     }
 
     #[test]
+    fn session_cookie_sign_and_invalidate_on_password_change() {
+        let secret = random_token();
+        let h1 = hash_password("pass1");
+        let h2 = hash_password("pass2");
+        let token = sign_session(&secret, &h1);
+        assert!(verify_session(&secret, &h1, &token));
+        assert!(!verify_session(&secret, &h2, &token));
+        assert!(!verify_session(&secret, &h1, "tampered.token"));
+    }
+
+    #[test]
     fn normalize_remote_windows_backslashes() {
         assert_eq!(
             normalize_remote_path(r"storagebox:Yapıcı Metal\İş Bilgisayarım\Powermill\"),
             "storagebox:Yapıcı Metal/İş Bilgisayarım/Powermill"
         );
+    }
+
+    #[test]
+    fn firewall_scope_mapping() {
+        assert_eq!(firewall_scope_to_remoteip("local"), Some("LocalSubnet"));
+        assert_eq!(firewall_scope_to_remoteip("vpn"), Some("100.64.0.0/10"));
+        assert_eq!(
+            firewall_scope_to_remoteip("local_vpn"),
+            Some("LocalSubnet,100.64.0.0/10")
+        );
+        assert_eq!(firewall_scope_to_remoteip("any"), Some("Any"));
+        assert_eq!(firewall_scope_to_remoteip("none"), None);
     }
 }
