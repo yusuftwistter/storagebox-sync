@@ -54,6 +54,17 @@ type BrowseRequest = {
   initialPath?: string;
   onSelect: (path: string) => void;
 };
+type ConfirmFn = (
+  message: string,
+  opts?: { title?: string; confirmLabel?: string; danger?: boolean },
+) => Promise<boolean>;
+type ConfirmDialogState = {
+  title?: string;
+  message: string;
+  confirmLabel?: string;
+  danger?: boolean;
+  resolve: (ok: boolean) => void;
+};
 
 const MAX_LOGS = 1000;
 
@@ -100,10 +111,22 @@ export default function App() {
   const [serverConn, setServerConn] = useState<ServerConnectionState>("connected");
   const [authNeeded, setAuthNeeded] = useState(false);
   const [browseReq, setBrowseReq] = useState<BrowseRequest | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const pendingLogs = useRef<LogLine[]>([]);
 
   const lang: ResolvedLang = resolveLang(config?.language);
   const t = STRINGS[lang];
+
+  const askConfirm: ConfirmFn = (message, opts) =>
+    new Promise((resolve) => {
+      setConfirmDialog({
+        title: opts?.title,
+        message,
+        confirmLabel: opts?.confirmLabel,
+        danger: opts?.danger,
+        resolve,
+      });
+    });
 
   async function pickPath(
     directory: boolean,
@@ -199,7 +222,9 @@ export default function App() {
       setError(t.updateBanner.busyError);
       return;
     }
-    if (!confirm(t.server.confirmServerUpdate(info.version))) {
+    if (!(await askConfirm(t.server.confirmServerUpdate(info.version), {
+      confirmLabel: t.server.installServerUpdateNow,
+    }))) {
       return;
     }
     setError(null);
@@ -233,6 +258,11 @@ export default function App() {
       setError(t.updateBanner.busyError);
       return;
     }
+    const confirmed = await askConfirm(
+      t.settings.newVersionConfirm(availableUpdate.version),
+      { confirmLabel: t.updateBanner.updateNow },
+    );
+    if (!confirmed) return;
     setInstallingUpdate(true);
     try {
       await availableUpdate.downloadAndInstall();
@@ -293,7 +323,7 @@ export default function App() {
   }
 
   async function stopSync() {
-    if (confirm(t.topbar.stopConfirm)) {
+    if (await askConfirm(t.topbar.stopConfirm, { confirmLabel: t.topbar.stop, danger: true })) {
       await call("cancel_sync");
     }
   }
@@ -538,6 +568,7 @@ export default function App() {
             t={t}
             onStopSync={stopSync}
             pickPath={pickPath}
+            askConfirm={askConfirm}
           />
         )}
         {config && tab === "remote" && (
@@ -550,7 +581,13 @@ export default function App() {
             applyConfig={applyConfig}
             t={t}
             pickPath={pickPath}
+            askConfirm={askConfirm}
             serverInfo={serverInfo}
+            availableUpdate={availableUpdate}
+            installingUpdate={installingUpdate}
+            onDesktopUpdateFound={setAvailableUpdate}
+            onInstallDesktopUpdate={installBannerUpdate}
+            serverUpdate={serverUpdate}
             serverUpdatePhase={serverUpdatePhase}
             onServerUpdateFound={setServerUpdate}
             onInstallServerUpdate={installServerUpdate}
@@ -579,6 +616,44 @@ export default function App() {
           t={t}
           onClose={() => setBrowseReq(null)}
         />
+      )}
+
+      {confirmDialog && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            confirmDialog.resolve(false);
+            setConfirmDialog(null);
+          }}
+        >
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>{confirmDialog.title ?? t.modal.confirmTitle}</h3>
+            <p className="hint" style={{ marginTop: 10, color: "var(--text)", fontSize: 13 }}>
+              {confirmDialog.message}
+            </p>
+            <div className="card-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  confirmDialog.resolve(false);
+                  setConfirmDialog(null);
+                }}
+              >
+                {t.modal.cancel}
+              </button>
+              <button
+                type="button"
+                className={confirmDialog.danger ? "danger" : "primary"}
+                onClick={() => {
+                  confirmDialog.resolve(true);
+                  setConfirmDialog(null);
+                }}
+              >
+                {confirmDialog.confirmLabel ?? t.modal.confirm}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -838,6 +913,7 @@ function PairsTab({
   t,
   onStopSync,
   pickPath,
+  askConfirm,
 }: {
   config: Config;
   snapshot: Snapshot | null;
@@ -847,6 +923,7 @@ function PairsTab({
   t: Strings;
   onStopSync: () => void;
   pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
+  askConfirm: ConfirmFn;
 }) {
   const [local, setLocal] = useState("");
   const [remote, setRemote] = useState("");
@@ -958,9 +1035,15 @@ function PairsTab({
                   <button
                     className="primary"
                     disabled={disabled}
-                    onClick={() => {
-                      if (confirm(t.pairs.confirmDeletesPrompt(pair.name)))
+                    onClick={async () => {
+                      if (
+                        await askConfirm(t.pairs.confirmDeletesPrompt(pair.name), {
+                          confirmLabel: t.pairs.confirmDeletes,
+                          danger: true,
+                        })
+                      ) {
                         call("confirm_deletes", { id: pair.id });
+                      }
                     }}
                   >
                     {t.pairs.confirmDeletes}
@@ -1007,9 +1090,15 @@ function PairsTab({
               <button
                 className="danger ghost"
                 disabled={disabled}
-                onClick={() => {
-                  if (confirm(t.pairs.removeConfirm(pair.name)))
+                onClick={async () => {
+                  if (
+                    await askConfirm(t.pairs.removeConfirm(pair.name), {
+                      confirmLabel: t.pairs.remove,
+                      danger: true,
+                    })
+                  ) {
                     applyConfig(call<Config>("remove_pair", { id: pair.id }));
+                  }
                 }}
               >
                 {t.pairs.remove}
@@ -1248,7 +1337,13 @@ function SettingsTab({
   applyConfig,
   t,
   pickPath,
+  askConfirm,
   serverInfo,
+  availableUpdate,
+  installingUpdate,
+  onDesktopUpdateFound,
+  onInstallDesktopUpdate,
+  serverUpdate,
   serverUpdatePhase,
   onServerUpdateFound,
   onInstallServerUpdate,
@@ -1259,7 +1354,13 @@ function SettingsTab({
   applyConfig: (p: Promise<Config | undefined>) => Promise<Config | undefined>;
   t: Strings;
   pickPath: (directory: boolean, onSelect: (path: string) => void, initialPath?: string) => void;
+  askConfirm: ConfirmFn;
   serverInfo: ServerInfo | null;
+  availableUpdate: Awaited<ReturnType<typeof apiCheckUpdate>> | null;
+  installingUpdate: boolean;
+  onDesktopUpdateFound: (u: Awaited<ReturnType<typeof apiCheckUpdate>> | null) => void;
+  onInstallDesktopUpdate: () => Promise<void>;
+  serverUpdate: ServerUpdateInfo | null;
   serverUpdatePhase: "idle" | "downloading" | "restarting";
   onServerUpdateFound: (info: ServerUpdateInfo | null) => void;
   onInstallServerUpdate: (info?: ServerUpdateInfo | null) => Promise<void>;
@@ -1349,28 +1450,18 @@ function SettingsTab({
         } else {
           onServerUpdateFound(found);
           setUpdateMsg(`${t.server.serverUpdateReady} v${found.version} (${found.tag})`);
-          await onInstallServerUpdate(found);
         }
         return;
       }
       const update = await apiCheckUpdate();
       if (!update) {
+        onDesktopUpdateFound(null);
         const current = await apiGetVersion().catch(() => "");
         setUpdateMsg(t.settings.upToDate(current));
         return;
       }
-      if (confirm(t.settings.newVersionConfirm(update.version))) {
-        const state = await apiInvoke<Snapshot>("get_state");
-        if (state.running) {
-          setUpdateMsg(t.settings.syncRunningUpdateWait);
-          return;
-        }
-        setUpdateMsg(t.settings.downloadingVersion(update.version));
-        await update.downloadAndInstall();
-        await apiRelaunch();
-      } else {
-        setUpdateMsg(t.settings.versionReady(update.version));
-      }
+      onDesktopUpdateFound(update);
+      setUpdateMsg(t.settings.versionReady(update.version));
     } catch (err) {
       setUpdateMsg(t.settings.checkFailed(errorText(err)));
     } finally {
@@ -1474,7 +1565,14 @@ function SettingsTab({
   }
 
   async function uninstallService() {
-    if (!confirm(t.server.uninstallServiceConfirm)) return;
+    if (
+      !(await askConfirm(t.server.uninstallServiceConfirm, {
+        confirmLabel: t.server.uninstallServiceBtn,
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     setSvcBusy(true);
     setSvcMsg(null);
     try {
@@ -1505,7 +1603,14 @@ function SettingsTab({
   }
 
   async function clearPassword() {
-    if (!confirm(t.server.clearPasswordConfirm)) return;
+    if (
+      !(await askConfirm(t.server.clearPasswordConfirm, {
+        confirmLabel: t.server.clearPasswordBtn,
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     setPassMsg(null);
     const ok = await call("set_web_password", { password: "" });
     if (ok !== undefined) {
@@ -1861,14 +1966,21 @@ function SettingsTab({
                 disabled={updating || serverUpdatePhase !== "idle"}
                 onClick={checkUpdates}
               >
-                {serverUpdatePhase === "downloading"
-                  ? t.server.installingServerUpdate
-                  : serverUpdatePhase === "restarting"
-                    ? t.server.restartingServer
-                    : updating
-                      ? t.settings.checkingUpdates
-                      : t.server.checkServerUpdates}
+                {updating ? t.settings.checkingUpdates : t.server.checkServerUpdates}
               </button>
+              {serverUpdate && serverUpdate.selfUpdateSupported !== false && (
+                <button
+                  className="primary"
+                  disabled={serverUpdatePhase !== "idle"}
+                  onClick={() => onInstallServerUpdate(serverUpdate)}
+                >
+                  {serverUpdatePhase === "downloading"
+                    ? t.server.installingServerUpdate
+                    : serverUpdatePhase === "restarting"
+                      ? t.server.restartingServer
+                      : `${t.server.installServerUpdateNow} (v${serverUpdate.version})`}
+                </button>
+              )}
               {updateMsg && <span className="hint">{updateMsg}</span>}
             </div>
           </div>
@@ -1886,9 +1998,20 @@ function SettingsTab({
           </label>
           <p className="hint">{t.settings.trayHint}</p>
           <div className="card-actions">
-            <button disabled={updating} onClick={checkUpdates}>
+            <button disabled={updating || installingUpdate} onClick={checkUpdates}>
               {updating ? t.settings.checkingUpdates : t.settings.checkUpdates}
             </button>
+            {availableUpdate && (
+              <button
+                className="primary"
+                disabled={installingUpdate}
+                onClick={onInstallDesktopUpdate}
+              >
+                {installingUpdate
+                  ? t.updateBanner.downloading
+                  : `${t.updateBanner.updateNow} (v${availableUpdate.version})`}
+              </button>
+            )}
             {updateMsg && <span className="hint">{updateMsg}</span>}
           </div>
         </div>

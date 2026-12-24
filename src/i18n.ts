@@ -101,6 +101,11 @@ export interface Strings {
     manualOnly: string;
     reconnectNow: string;
   };
+  modal: {
+    confirmTitle: string;
+    cancel: string;
+    confirm: string;
+  };
   dismissError: string;
   pairs: {
     emptyPrefix: string;
@@ -338,6 +343,11 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       },
       manualOnly: "Storage Box çevrimdışı — otomatik yeniden bağlanma kapalı.",
       reconnectNow: "Şimdi yeniden bağlan",
+    },
+    modal: {
+      confirmTitle: "Onay",
+      cancel: "İptal",
+      confirm: "Onayla",
     },
     dismissError: "Kapatmak için tıkla",
     pairs: {
@@ -584,6 +594,11 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       },
       manualOnly: "Storage Box offline — automatic reconnect is disabled.",
       reconnectNow: "Reconnect now",
+    },
+    modal: {
+      confirmTitle: "Confirmation",
+      cancel: "Cancel",
+      confirm: "Confirm",
     },
     dismissError: "Click to dismiss",
     pairs: {
