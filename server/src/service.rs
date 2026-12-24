@@ -436,12 +436,16 @@ pub fn install_service(
         if defer_start {
             // Handoff from foreground process: start the service 2 seconds later once this process releases the port.
             use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
             let _ = Command::new("cmd.exe")
                 .args([
                     "/C",
-                    &format!("ping -n 3 127.0.0.1 >nul & sc.exe start {WINDOWS_SERVICE_NAME}"),
+                    &format!("ping -n 3 127.0.0.1 >nul & sc.exe start {WINDOWS_SERVICE_NAME} >nul 2>&1"),
                 ])
-                .creation_flags(0x0800_0000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000 | 0x0000_0008 | 0x0000_0200)
                 .spawn();
             return Ok(if en {
                 format!(

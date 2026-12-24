@@ -312,15 +312,17 @@ async fn api_events(
         .event("state")
         .data(serde_json::to_string(&initial_snapshot).unwrap_or_default())));
 
-    let updates = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(ServerEvent::State(snap)) => Some(Ok(Event::default()
-            .event("state")
-            .data(serde_json::to_string(&snap).unwrap_or_default()))),
-        Ok(ServerEvent::LogsBatch(batch)) => Some(Ok(Event::default()
-            .event("logs_batch")
-            .data(serde_json::to_string(&batch).unwrap_or_default()))),
-        Err(_) => None,
-    });
+    let updates = BroadcastStream::new(rx)
+        .take_while(|item| !matches!(item, Ok(ServerEvent::CloseStreams)))
+        .filter_map(|item| match item {
+            Ok(ServerEvent::State(snap)) => Some(Ok(Event::default()
+                .event("state")
+                .data(serde_json::to_string(&snap).unwrap_or_default()))),
+            Ok(ServerEvent::LogsBatch(batch)) => Some(Ok(Event::default()
+                .event("logs_batch")
+                .data(serde_json::to_string(&batch).unwrap_or_default()))),
+            Ok(ServerEvent::CloseStreams) | Err(_) => None,
+        });
 
     Ok(Sse::new(initial.chain(updates))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))

@@ -248,41 +248,11 @@ pub async fn apply_self_update_from_running(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let svc = service::query_service_status();
-        if running_as_service || svc.running {
-            let svc_name = service::WINDOWS_SERVICE_NAME;
-            let staged_ps = staged.to_string_lossy().replace('\'', "''");
-            let current_ps = current_exe.to_string_lossy().replace('\'', "''");
-            let ps_script = format!(
-                "Start-Sleep -Seconds 1; Stop-Service -Name '{svc_name}' -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ try {{ Move-Item -LiteralPath '{staged_ps}' -Destination '{current_ps}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}; Start-Service -Name '{svc_name}'"
-            );
-            Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &ps_script,
-                ])
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .map_err(|e| format!("Failed to spawn updater helper: {e}"))?;
-            let msg = if en {
-                format!(
-                    "Updating Windows Service to v{} and restarting…",
-                    info.latest_version
-                )
-            } else {
-                format!(
-                    "Windows Hizmeti v{} sürümüne güncellenip yeniden başlatılıyor…",
-                    info.latest_version
-                )
-            };
-            return Ok((msg, false));
-        }
+        use std::process::Stdio;
+        const DETACHED_FLAGS: u32 = 0x0800_0000 | 0x0000_0008 | 0x0000_0200; // CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 
-        // Foreground mode on Windows: rename running exe -> .old, move .new -> current, spawn new after 2s.
+        // Windows allows renaming a running executable to .old and moving .new into its place atomically.
+        // Doing this BEFORE stopping the service eliminates file-lock races and rolls back cleanly on failure.
         let old_exe = current_exe.with_extension("old");
         let _ = std::fs::remove_file(&old_exe);
         std::fs::rename(&current_exe, &old_exe)
@@ -291,6 +261,37 @@ pub async fn apply_self_update_from_running(
             let _ = std::fs::rename(&old_exe, &current_exe);
             return Err(format!("Could not install new executable: {e}"));
         }
+
+        let svc = service::query_service_status();
+        if running_as_service || svc.running {
+            let svc_name = service::WINDOWS_SERVICE_NAME;
+            let script = format!(
+                "ping -n 3 127.0.0.1 >nul & sc.exe stop {svc_name} >nul 2>&1 & ping -n 3 127.0.0.1 >nul & sc.exe start {svc_name} >nul 2>&1 & ping -n 4 127.0.0.1 >nul & sc.exe start {svc_name} >nul 2>&1"
+            );
+            Command::new("cmd.exe")
+                .args(["/C", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(DETACHED_FLAGS)
+                .spawn()
+                .map_err(|e| format!("Failed to spawn service restarter: {e}"))?;
+            let msg = if en {
+                format!(
+                    "Updated Windows Service binary to v{}. Restarting service…",
+                    info.latest_version
+                )
+            } else {
+                format!(
+                    "Windows Hizmeti v{} sürümüne güncellendi. Servis yeniden başlatılıyor…",
+                    info.latest_version
+                )
+            };
+            // Trigger clean self-shutdown after flushing HTTP response so the service stops immediately.
+            return Ok((msg, true));
+        }
+
+        // Foreground mode on Windows: binary is already swapped; spawn the new exe after 2s and exit.
         let relaunch = format!(
             "ping -n 3 127.0.0.1 >nul & start \"\" \"{}\" run --no-browser --config-dir \"{}\"",
             current_exe.display(),
@@ -298,7 +299,10 @@ pub async fn apply_self_update_from_running(
         );
         let _ = Command::new("cmd.exe")
             .args(["/C", &relaunch])
-            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_FLAGS)
             .spawn();
         let msg = if en {
             format!("Updated to v{}. Restarting server…", info.latest_version)

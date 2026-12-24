@@ -194,7 +194,7 @@ pub async fn run_server(
     // Forward Ctrl+C or Windows SCM shutdown into the shared shutdown signal.
     {
         let stop_flag_c = stop_flag.clone();
-        let stop_notify_c = stop_notify.clone();
+        let eng_stop = engine.clone();
         tokio::spawn(async move {
             if let Some(ext) = external_shutdown {
                 ext.notified().await;
@@ -202,7 +202,7 @@ pub async fn run_server(
                 let _ = tokio::signal::ctrl_c().await;
             }
             stop_flag_c.store(true, Ordering::SeqCst);
-            stop_notify_c.notify_waiters();
+            eng_stop.trigger_shutdown();
         });
     }
 
@@ -296,6 +296,8 @@ pub async fn run_server(
         let mut did_rebind = false;
         let rebind_flag = Arc::new(AtomicBool::new(false));
         let rebind_flag_c = rebind_flag.clone();
+        let grace_done = Arc::new(Notify::new());
+        let grace_done_c = grace_done.clone();
 
         let graceful = async move {
             tokio::select! {
@@ -306,16 +308,27 @@ pub async fn run_server(
                     stop_flag_loop.store(true, Ordering::SeqCst);
                 }
             }
+            grace_done_c.notify_waiters();
         };
 
-        if let Err(err) = axum::serve(
+        let server_fut = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(graceful)
-        .await
-        {
-            engine.log(None, format!("HTTP server error: {err}"));
+        .with_graceful_shutdown(graceful);
+
+        tokio::select! {
+            res = server_fut => {
+                if let Err(err) = res {
+                    engine.log(None, format!("HTTP server error: {err}"));
+                }
+            }
+            _ = async {
+                grace_done.notified().await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            } => {
+                engine.log(None, "Graceful HTTP shutdown timeout; closing remaining connections");
+            }
         }
 
         if rebind_flag.load(Ordering::SeqCst) && !stop_flag.load(Ordering::SeqCst) {

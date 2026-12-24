@@ -110,6 +110,7 @@ struct ReconnectState {
 pub enum ServerEvent {
     State(Snapshot),
     LogsBatch(Vec<LogLine>),
+    CloseStreams,
 }
 
 pub struct Engine {
@@ -170,10 +171,12 @@ impl Engine {
     }
 
     pub fn trigger_rebind(&self) {
+        let _ = self.events.send(ServerEvent::CloseStreams);
         self.rebind_notify.notify_waiters();
     }
 
     pub fn trigger_shutdown(&self) {
+        let _ = self.events.send(ServerEvent::CloseStreams);
         self.shutdown_notify.notify_waiters();
     }
 
