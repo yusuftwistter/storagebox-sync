@@ -5,7 +5,7 @@
 <h1 align="center">Storage Box Sync</h1>
 
 <p align="center">
-  Hetzner Storage Box (ve diğer SFTP sunucuları) için <b>Linux</b> ve <b>Windows</b> üzerinde çalışan, sistem tepsisi destekli iki yönlü klasör eşitleme uygulaması ve <b>Windows Server / Linux</b> için oturumsuz servis + Web Panel sürümü.
+  Hetzner Storage Box (ve diğer SFTP sunucuları) için <b>Linux</b> ve <b>Windows</b> üzerinde çalışan, sistem tepsisi destekli iki yönlü klasör eşitleme uygulaması ve <b>Windows Server / Linux sunucu</b> için oturumsuz servis + Web Panel sürümü.
 </p>
 
 <p align="center">
