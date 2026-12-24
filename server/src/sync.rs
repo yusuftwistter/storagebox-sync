@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -93,7 +93,17 @@ pub struct LogLine {
 pub struct Snapshot {
     pub paused: bool,
     pub running: bool,
+    pub offline: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempts: u32,
+    pub next_reconnect_seconds: Option<u64>,
     pub pairs: HashMap<String, PairStatus>,
+}
+
+#[derive(Default)]
+struct ReconnectState {
+    attempts: u32,
+    next_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -109,10 +119,13 @@ pub struct Engine {
     logs: Mutex<VecDeque<LogLine>>,
     pending_emit: Mutex<VecDeque<LogLine>>,
     log_file_lock: Mutex<()>,
+    reconnect: Mutex<ReconnectState>,
     running: AtomicBool,
     pub paused: AtomicBool,
     cancelled: AtomicBool,
+    manual_reconnect: AtomicBool,
     cancel_notify: Arc<Notify>,
+    pub reconnect_notify: Arc<Notify>,
     pub events: broadcast::Sender<ServerEvent>,
     pub active_listen: Mutex<(String, u16)>,
     pub rebind_notify: Arc<Notify>,
@@ -132,10 +145,13 @@ impl Engine {
             logs: Mutex::new(VecDeque::new()),
             pending_emit: Mutex::new(VecDeque::new()),
             log_file_lock: Mutex::new(()),
+            reconnect: Mutex::new(ReconnectState::default()),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            manual_reconnect: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            reconnect_notify: Arc::new(Notify::new()),
             events: tx,
             active_listen: Mutex::new(active_listen),
             rebind_notify: Arc::new(Notify::new()),
@@ -190,7 +206,7 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let config = self.config();
         let statuses = self.statuses.lock().unwrap();
-        let pairs = config
+        let pairs: HashMap<String, PairStatus> = config
             .pairs
             .iter()
             .map(|pair| {
@@ -207,11 +223,88 @@ impl Engine {
                 (pair.id.clone(), status)
             })
             .collect();
+        let paused = self.paused.load(Ordering::SeqCst);
+        let running = self.is_running();
+        let offline = pairs.values().any(|s| s.state == PairState::Offline);
+        let reconnecting = offline && config.auto_reconnect && !paused && !running;
+        let rs = self.reconnect.lock().unwrap();
+        let reconnect_attempts = if offline { rs.attempts } else { 0 };
+        let next_reconnect_seconds = if reconnecting {
+            rs.next_at
+                .map(|t| t.saturating_duration_since(Instant::now()).as_secs())
+        } else {
+            None
+        };
         Snapshot {
-            paused: self.paused.load(Ordering::SeqCst),
-            running: self.is_running(),
+            paused,
+            running,
+            offline,
+            reconnecting,
+            reconnect_attempts,
+            next_reconnect_seconds,
             pairs,
         }
+    }
+
+    pub fn has_offline_pairs(&self) -> bool {
+        let config = self.config();
+        let statuses = self.statuses.lock().unwrap();
+        config.pairs.iter().any(|p| {
+            statuses
+                .get(&p.id)
+                .is_some_and(|s| s.state == PairState::Offline)
+        })
+    }
+
+    pub fn has_offline_initialized_pairs(&self) -> bool {
+        let config = self.config();
+        let statuses = self.statuses.lock().unwrap();
+        config.pairs.iter().any(|p| {
+            p.initialized
+                && p.enabled
+                && statuses
+                    .get(&p.id)
+                    .is_some_and(|s| s.state == PairState::Offline)
+        })
+    }
+
+    pub fn clear_uninitialized_offline(&self, en: bool) -> bool {
+        let config = self.config();
+        let mut statuses = self.statuses.lock().unwrap();
+        let mut changed = false;
+        for p in &config.pairs {
+            if !p.initialized
+                && let Some(st) = statuses.get_mut(&p.id)
+                && st.state == PairState::Offline
+            {
+                st.state = PairState::NeedsInit;
+                st.message = Some(
+                    tr_en(
+                        en,
+                        "Bağlantı geri geldi — ilk eşitlemeyi tekrar başlatabilirsin",
+                        "Connection restored — you can start initial sync again",
+                    )
+                    .to_string(),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn trigger_reconnect_now(&self) {
+        {
+            let mut rs = self.reconnect.lock().unwrap();
+            rs.next_at = Some(Instant::now());
+        }
+        self.manual_reconnect.store(true, Ordering::SeqCst);
+        self.reconnect_notify.notify_waiters();
+    }
+
+    fn reset_reconnect(&self) {
+        let mut rs = self.reconnect.lock().unwrap();
+        rs.attempts = 0;
+        rs.next_at = None;
     }
 
     fn state_of(&self, id: &str) -> Option<PairState> {
@@ -743,10 +836,21 @@ fn classify_lang(output: &str, en: bool) -> (PairState, String) {
         "dial tcp",
         "no such host",
         "connection refused",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
         "network is unreachable",
+        "network is down",
+        "no route to host",
         "host is down",
         "temporary failure in name resolution",
         "i/o timeout",
+        "connection timed out",
+        "operation timed out",
+        "deadline exceeded",
+        "tls handshake timeout",
+        "couldn't connect ssh",
+        "ssh: handshake failed",
     ];
     if lower.contains("unable to authenticate") || lower.contains("knownhosts") {
         (
@@ -843,6 +947,12 @@ fn common_args(config: &Config, dry_run: bool) -> Vec<String> {
         "15s".into(),
         "--timeout".into(),
         "1m".into(),
+        "--retries".into(),
+        "3".into(),
+        "--retries-sleep".into(),
+        "5s".into(),
+        "--low-level-retries".into(),
+        "5".into(),
         "--transfers".into(),
         transfers.to_string(),
         "--checkers".into(),
@@ -1276,20 +1386,157 @@ async fn init_pair_inner(engine: &Arc<Engine>, id: &str, dry_run: bool) -> Resul
     Ok(out.output)
 }
 
+async fn probe_remote_reachable(config: &Config) -> bool {
+    let host = config.remote.host.trim();
+    if host.is_empty() {
+        return true;
+    }
+    let port = if config.remote.port == 0 {
+        23
+    } else {
+        config.remote.port
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 pub fn start_scheduler(engine: Arc<Engine>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut last_run: Option<Instant> = None;
+        let mut last_wall = SystemTime::now();
         loop {
-            let interval = Duration::from_secs(engine.config().interval_minutes.max(1) * 60);
-            let due = last_run.is_none_or(|t| t.elapsed() >= interval);
-            if due
-                && !engine.paused.load(Ordering::SeqCst)
-                && run_all(engine.clone(), None, false, false).await
+            let reconnect_notify = engine.reconnect_notify.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = reconnect_notify.notified() => {}
+            }
+
+            let now_wall = SystemTime::now();
+            let resumed_from_sleep = now_wall
+                .duration_since(last_wall)
+                .is_ok_and(|d| d > Duration::from_secs(90));
+            last_wall = now_wall;
+
+            let manual_wake = engine.manual_reconnect.swap(false, Ordering::SeqCst);
+            let cfg = engine.config();
+            let en = cfg.is_en();
+
+            if engine.paused.load(Ordering::SeqCst) || engine.is_running() {
+                continue;
+            }
+
+            if engine.has_offline_pairs() {
+                if !cfg.auto_reconnect && !manual_wake {
+                    let had_schedule = {
+                        let mut rs = engine.reconnect.lock().unwrap();
+                        let had = rs.next_at.is_some();
+                        rs.next_at = None;
+                        had
+                    };
+                    if had_schedule {
+                        engine.emit_state();
+                    }
+                    let interval = Duration::from_secs(cfg.interval_minutes.max(1) * 60);
+                    let due = last_run.is_none_or(|t| t.elapsed() >= interval);
+                    if due && run_all(engine.clone(), None, false, false).await {
+                        last_run = Some(Instant::now());
+                    }
+                    continue;
+                }
+
+                let recon_secs = cfg.reconnect_interval_seconds.clamp(10, 600);
+                let now_inst = Instant::now();
+                let should_probe = {
+                    let mut rs = engine.reconnect.lock().unwrap();
+                    if manual_wake || resumed_from_sleep {
+                        true
+                    } else if let Some(next_at) = rs.next_at {
+                        let max_at = now_inst + Duration::from_secs(recon_secs);
+                        if next_at > max_at {
+                            rs.next_at = Some(max_at);
+                        }
+                        now_inst >= rs.next_at.unwrap()
+                    } else {
+                        rs.next_at = Some(now_inst + Duration::from_secs(recon_secs));
+                        false
+                    }
+                };
+
+                if !should_probe {
+                    engine.emit_state();
+                    continue;
+                }
+
+                let attempt = {
+                    let mut rs = engine.reconnect.lock().unwrap();
+                    rs.attempts = rs.attempts.saturating_add(1);
+                    rs.next_at = None;
+                    rs.attempts
+                };
+                engine.emit_state();
+
+                if probe_remote_reachable(&cfg).await {
+                    engine.log(
+                        None,
+                        tr_en(
+                            en,
+                            "Sunucu bağlantısı geri geldi — eşitleme yeniden başlatılıyor",
+                            "Server connection restored — resuming sync",
+                        ),
+                    );
+                    engine.reset_reconnect();
+                    let cleared_init = engine.clear_uninitialized_offline(en);
+                    if engine.has_offline_initialized_pairs() {
+                        if run_all(engine.clone(), None, false, manual_wake).await {
+                            last_run = Some(Instant::now());
+                        }
+                    } else if cleared_init {
+                        engine.emit_state();
+                    }
+                } else {
+                    {
+                        let mut rs = engine.reconnect.lock().unwrap();
+                        rs.next_at = Some(Instant::now() + Duration::from_secs(recon_secs));
+                    }
+                    if manual_wake || attempt == 1 || attempt == 3 || attempt.is_multiple_of(5) {
+                        engine.log(
+                            None,
+                            if en {
+                                format!(
+                                    "Server still unreachable (attempt #{attempt}); retrying in {recon_secs}s"
+                                )
+                            } else {
+                                format!(
+                                    "Sunucuya hâlâ ulaşılamıyor (deneme #{attempt}); {recon_secs} sn sonra tekrar denenecek"
+                                )
+                            },
+                        );
+                    }
+                    engine.emit_state();
+                }
+                continue;
+            }
+
             {
+                let mut rs = engine.reconnect.lock().unwrap();
+                if rs.attempts > 0 || rs.next_at.is_some() {
+                    rs.attempts = 0;
+                    rs.next_at = None;
+                }
+            }
+
+            let interval = Duration::from_secs(cfg.interval_minutes.max(1) * 60);
+            let due = resumed_from_sleep || last_run.is_none_or(|t| t.elapsed() >= interval);
+            if due && run_all(engine.clone(), None, false, false).await {
                 last_run = Some(Instant::now());
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
 }
@@ -1322,5 +1569,19 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--exclude /.ssh/**"));
         assert!(joined.contains("--use-json-log"));
+        assert!(joined.contains("--retries 3"));
+    }
+
+    #[test]
+    fn classifies_network_drops_as_offline_not_auth_error() {
+        let (st, _) = classify_lang("ERROR : read tcp: connection reset by peer", false);
+        assert!(st == PairState::Offline);
+        let (st2, _) = classify_lang("ERROR : write tcp: broken pipe", false);
+        assert!(st2 == PairState::Offline);
+        let (st3, _) = classify_lang(
+            "CRITICAL: couldn't connect SSH: ssh: handshake failed: ssh: unable to authenticate",
+            false,
+        );
+        assert!(st3 == PairState::Error);
     }
 }

@@ -72,13 +72,79 @@ export async function apiGetVersion(): Promise<string> {
   return info?.version ?? "";
 }
 
+export type ServerConnectionState = "connected" | "reconnecting";
+
 type SseListener = (payload: unknown) => void;
 let sseSource: EventSource | null = null;
 const sseListeners = new Map<string, Set<SseListener>>();
+let onServerConnCb: ((state: ServerConnectionState, reconnected: boolean) => void) | null = null;
+let sseDisconnected = false;
+let healthPollTimer: number | null = null;
+
+export function setServerConnectionHandler(
+  cb: ((state: ServerConnectionState, reconnected: boolean) => void) | null,
+) {
+  onServerConnCb = cb;
+}
+
+function stopHealthReconnectLoop() {
+  if (healthPollTimer !== null) {
+    window.clearInterval(healthPollTimer);
+    healthPollTimer = null;
+  }
+}
+
+function startHealthReconnectLoop() {
+  if (isTauri || healthPollTimer !== null) return;
+  healthPollTimer = window.setInterval(async () => {
+    const ok = await checkServerHealthNow();
+    if (ok) {
+      stopHealthReconnectLoop();
+      reconnectEvents();
+    }
+  }, 3000);
+}
+
+export async function checkServerHealthNow(): Promise<boolean> {
+  if (isTauri) return true;
+  try {
+    const res = await fetch(`/api/health?_t=${Date.now()}`, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    if (data?.ok) {
+      const wasDown = sseDisconnected;
+      sseDisconnected = false;
+      stopHealthReconnectLoop();
+      onServerConnCb?.("connected", wasDown);
+      return true;
+    }
+  } catch {
+    // still unreachable
+  }
+  return false;
+}
 
 function ensureSse() {
   if (sseSource || typeof EventSource === "undefined") return;
   const es = new EventSource("/api/events");
+  es.onopen = () => {
+    const wasDown = sseDisconnected;
+    sseDisconnected = false;
+    stopHealthReconnectLoop();
+    onServerConnCb?.("connected", wasDown);
+  };
+  es.onerror = () => {
+    if (sseSource !== es) return;
+    sseDisconnected = true;
+    onServerConnCb?.("reconnecting", false);
+    if (es.readyState === EventSource.CLOSED) {
+      sseSource = null;
+    }
+    startHealthReconnectLoop();
+  };
   for (const evt of ["state", "logs_batch", "log"]) {
     es.addEventListener(evt, (e: MessageEvent) => {
       try {
@@ -93,6 +159,7 @@ function ensureSse() {
 }
 
 export function reconnectEvents() {
+  stopHealthReconnectLoop();
   if (sseSource) {
     sseSource.close();
     sseSource = null;

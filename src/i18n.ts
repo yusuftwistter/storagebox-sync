@@ -96,6 +96,11 @@ export interface Strings {
     busyError: string;
     installFailed: string;
   };
+  offlineBanner: {
+    reconnecting: (attempts: number, secs: number | null) => string;
+    manualOnly: string;
+    reconnectNow: string;
+  };
   dismissError: string;
   pairs: {
     emptyPrefix: string;
@@ -170,6 +175,9 @@ export interface Strings {
     extraExcludes: string;
     extraExcludesPlaceholder: string;
     watchChanges: string;
+    autoReconnect: string;
+    reconnectInterval: string;
+    secondsUnit: string;
     syncHintPrefix: string;
     saved: string;
     save: string;
@@ -266,6 +274,8 @@ export interface Strings {
     releaseNotes: string;
     confirmServerUpdate: (ver: string) => string;
     cliUpdateHint: string;
+    serverDisconnected: string;
+    reconnectServerNow: string;
   };
 }
 
@@ -317,6 +327,17 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       later: "Sonra",
       busyError: "Eşitleme sürerken güncelleme kurulamaz. Bitmesini bekle.",
       installFailed: "Güncelleme kurulamadı:",
+    },
+    offlineBanner: {
+      reconnecting: (attempts, secs) => {
+        if (secs === null) {
+          return "Storage Box çevrimdışı — bağlantı kontrol ediliyor…";
+        }
+        const att = attempts > 0 ? `${attempts}. deneme · ` : "";
+        return `Storage Box çevrimdışı — otomatik yeniden bağlanılıyor (${att}sonraki kontrol: ${secs} sn)`;
+      },
+      manualOnly: "Storage Box çevrimdışı — otomatik yeniden bağlanma kapalı.",
+      reconnectNow: "Şimdi yeniden bağlan",
     },
     dismissError: "Kapatmak için tıkla",
     pairs: {
@@ -396,6 +417,9 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       extraExcludes: "Ek hariç tutulan desenler (her satıra bir desen)",
       extraExcludesPlaceholder: "node_modules/**\n.git/**\ndesktop.ini",
       watchChanges: "Dosya değiştiğinde otomatik eşitle (5 sn bekleme ile)",
+      autoReconnect: "Sunucu çevrimdışı olunca otomatik yeniden bağlan",
+      reconnectInterval: "Yeniden bağlanma kontrol aralığı",
+      secondsUnit: "sn",
       syncHintPrefix:
         "Bir eşitlemede dosyaların bu oranından fazlası silinecekse işlem durur ve senden onay ister. Varsayılan olarak /.ssh/**, Thumbs.db, .directory ve geçici dosyalar hariç tutulur. rclone:",
       saved: "Kaydedildi ✓",
@@ -498,6 +522,8 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       confirmServerUpdate: (ver) =>
         `Storage Box Sync Server v${ver} indirilsin, SHA-256 ile doğrulansın ve servis otomatik yeniden başlatılsın mı?`,
       cliUpdateHint: "RDP / SSH komut satırından güncelleme ve kontrol:",
+      serverDisconnected: "Sunucu bağlantısı kesildi — otomatik yeniden bağlanılıyor…",
+      reconnectServerNow: "Şimdi bağlan",
     },
   },
   en: {
@@ -547,6 +573,17 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       later: "Later",
       busyError: "Cannot install update while syncing. Wait for it to finish.",
       installFailed: "Could not install update:",
+    },
+    offlineBanner: {
+      reconnecting: (attempts, secs) => {
+        if (secs === null) {
+          return "Storage Box offline — checking connection…";
+        }
+        const att = attempts > 0 ? `attempt #${attempts} · ` : "";
+        return `Storage Box offline — reconnecting automatically (${att}next check in ${secs}s)`;
+      },
+      manualOnly: "Storage Box offline — automatic reconnect is disabled.",
+      reconnectNow: "Reconnect now",
     },
     dismissError: "Click to dismiss",
     pairs: {
@@ -626,6 +663,9 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       extraExcludes: "Extra exclude patterns (one per line)",
       extraExcludesPlaceholder: "node_modules/**\n.git/**\ndesktop.ini",
       watchChanges: "Auto-sync on file changes (5s debounce)",
+      autoReconnect: "Automatically reconnect when server goes offline",
+      reconnectInterval: "Reconnect check interval",
+      secondsUnit: "s",
       syncHintPrefix:
         "If more than this percentage of files would be deleted in one run, sync pauses for your approval. /.ssh/**, Thumbs.db, .directory and temp files are excluded by default. rclone:",
       saved: "Saved ✓",
@@ -728,6 +768,8 @@ export const STRINGS: Record<ResolvedLang, Strings> = {
       confirmServerUpdate: (ver) =>
         `Download Storage Box Sync Server v${ver}, verify SHA-256, and automatically restart the service?`,
       cliUpdateHint: "Update & manage from RDP / SSH command line:",
+      serverDisconnected: "Lost connection to server — reconnecting automatically…",
+      reconnectServerNow: "Reconnect now",
     },
   },
 };

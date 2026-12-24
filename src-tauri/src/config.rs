@@ -68,6 +68,10 @@ pub struct Config {
     pub transfers: u32,
     /// Additional user-configured rclone --exclude patterns.
     pub extra_excludes: Vec<String>,
+    /// Automatically probe and reconnect when the remote server goes offline.
+    pub auto_reconnect: bool,
+    /// Seconds between automatic offline reconnect checks (10..=600).
+    pub reconnect_interval_seconds: u64,
 }
 
 impl Default for Config {
@@ -82,6 +86,8 @@ impl Default for Config {
             language: "auto".into(),
             transfers: 8,
             extra_excludes: Vec::new(),
+            auto_reconnect: true,
+            reconnect_interval_seconds: 30,
         }
     }
 }
@@ -288,6 +294,7 @@ pub fn load(app: &AppHandle) -> Config {
                 pair.remote = normalize_remote_path(&pair.remote);
             }
             config.transfers = config.transfers.clamp(1, 32);
+            config.reconnect_interval_seconds = config.reconnect_interval_seconds.clamp(10, 600);
             config
         }
         Err(_) => {

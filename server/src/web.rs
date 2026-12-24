@@ -136,6 +136,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/set_pair_enabled", post(api_set_pair_enabled))
         .route("/api/set_paused", post(api_set_paused))
         .route("/api/sync_now", post(api_sync_now))
+        .route("/api/reconnect_now", post(api_reconnect_now))
         .route("/api/cancel_sync", post(api_cancel_sync))
         .route("/api/confirm_deletes", post(api_confirm_deletes))
         .route("/api/init_pair", post(api_init_pair))
@@ -382,6 +383,8 @@ struct SaveSettingsReq {
     transfers: Option<u32>,
     extra_excludes: Option<Vec<String>>,
     language: Option<String>,
+    auto_reconnect: Option<bool>,
+    reconnect_interval_seconds: Option<u64>,
 }
 
 fn validate_rclone_path(path: &str, en: bool) -> Result<(), String> {
@@ -446,8 +449,15 @@ async fn api_save_settings(
         if let Some(lang) = normalized_lang {
             c.language = lang;
         }
+        if let Some(ar) = req.auto_reconnect {
+            c.auto_reconnect = ar;
+        }
+        if let Some(secs) = req.reconnect_interval_seconds {
+            c.reconnect_interval_seconds = secs.clamp(10, 600);
+        }
     })
     .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.engine.reconnect_notify.notify_waiters();
     Ok(Json(updated))
 }
 
@@ -913,6 +923,19 @@ async fn api_sync_now(
 ) -> Result<Json<serde_json::Value>, Response> {
     require_auth(&state, &headers)?;
     tokio::spawn(sync::run_all(state.engine.clone(), req.id, false, true));
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn api_reconnect_now(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Response> {
+    require_auth(&state, &headers)?;
+    if state.engine.has_offline_pairs() {
+        state.engine.trigger_reconnect_now();
+    } else {
+        tokio::spawn(sync::run_all(state.engine.clone(), None, false, true));
+    }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

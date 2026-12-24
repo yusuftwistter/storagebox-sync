@@ -10,12 +10,15 @@ import {
   apiListen,
   apiRelaunch,
   apiRunServerSelfUpdate,
+  checkServerHealthNow,
   isAuthRequiredError,
   isTauri,
   pickNativePath,
   reconnectEvents,
   setAuthRequiredHandler,
+  setServerConnectionHandler,
   waitForServerBackOnline,
+  type ServerConnectionState,
   type ServerUpdateInfo,
 } from "./api";
 import type {
@@ -94,6 +97,7 @@ export default function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  const [serverConn, setServerConn] = useState<ServerConnectionState>("connected");
   const [authNeeded, setAuthNeeded] = useState(false);
   const [browseReq, setBrowseReq] = useState<BrowseRequest | null>(null);
   const pendingLogs = useRef<LogLine[]>([]);
@@ -142,7 +146,18 @@ export default function App() {
 
   useEffect(() => {
     setAuthRequiredHandler(() => setAuthNeeded(true));
-    return () => setAuthRequiredHandler(null);
+    if (!isTauri) {
+      setServerConnectionHandler((connState, reconnected) => {
+        setServerConn(connState);
+        if (reconnected) {
+          loadInitialData();
+        }
+      });
+    }
+    return () => {
+      setAuthRequiredHandler(null);
+      setServerConnectionHandler(null);
+    };
   }, []);
 
   useEffect(() => {
@@ -385,9 +400,47 @@ export default function App() {
         ))}
       </nav>
 
+      {!isTauri && serverConn === "reconnecting" && serverUpdatePhase !== "restarting" && (
+        <div className="banner warn-banner">
+          <span>{t.server.serverDisconnected}</span>
+          <div className="actions">
+            <button
+              className="primary"
+              onClick={async () => {
+                const ok = await checkServerHealthNow();
+                if (ok) {
+                  reconnectEvents();
+                  loadInitialData();
+                }
+              }}
+            >
+              {t.server.reconnectServerNow}
+            </button>
+          </div>
+        </div>
+      )}
+
       {!isTauri && serverInfo && !serverInfo.authEnabled && !serverInfo.isLocalClient && (
         <div className="banner warn-banner">
           <span>{t.server.noPasswordWarn}</span>
+        </div>
+      )}
+
+      {snapshot?.offline && !snapshot.running && !snapshot.paused && (
+        <div className="banner warn-banner">
+          <span>
+            {snapshot.reconnecting
+              ? t.offlineBanner.reconnecting(
+                  snapshot.reconnectAttempts,
+                  snapshot.nextReconnectSeconds,
+                )
+              : t.offlineBanner.manualOnly}
+          </span>
+          <div className="actions">
+            <button className="primary" onClick={() => call("reconnect_now")}>
+              {t.offlineBanner.reconnectNow}
+            </button>
+          </div>
         </div>
       )}
 
@@ -919,6 +972,14 @@ function PairsTab({
                     {t.pairs.retry}
                   </button>
                 </>
+              ) : st.state === "offline" ? (
+                <button
+                  className="primary"
+                  disabled={disabled}
+                  onClick={() => call("reconnect_now")}
+                >
+                  {t.offlineBanner.reconnectNow}
+                </button>
               ) : (
                 <button
                   className="primary"
@@ -1211,6 +1272,10 @@ function SettingsTab({
     (config.extraExcludes ?? []).join("\n"),
   );
   const [watchChanges, setWatchChanges] = useState(config.watchChanges);
+  const [autoReconnect, setAutoReconnect] = useState(config.autoReconnect ?? true);
+  const [reconnectIntervalSeconds, setReconnectIntervalSeconds] = useState(
+    config.reconnectIntervalSeconds || 30,
+  );
   const [rclonePath, setRclonePath] = useState(config.rclonePath);
   const [language, setLanguage] = useState<LanguageSetting>(config.language || "auto");
   const [version, setVersion] = useState<string>(t.settings.checking);
@@ -1339,6 +1404,8 @@ function SettingsTab({
         transfers,
         extraExcludes,
         language,
+        autoReconnect,
+        reconnectIntervalSeconds,
       }),
     );
     if (!next) return;
@@ -1462,6 +1529,11 @@ function SettingsTab({
   const transferOptions = [2, 4, 8, 12, 16, 24, 32];
   if (!transferOptions.includes(transfers)) transferOptions.push(transfers);
 
+  const reconnectOptions = [15, 30, 60, 120, 300];
+  if (!reconnectOptions.includes(reconnectIntervalSeconds)) {
+    reconnectOptions.push(reconnectIntervalSeconds);
+  }
+
   return (
     <div className="stack">
       <div className="card">
@@ -1555,6 +1627,36 @@ function SettingsTab({
           />
           {t.settings.watchChanges}
         </label>
+        <div className="row" style={{ marginTop: 10, alignItems: "center", flexWrap: "wrap", gap: 14 }}>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={autoReconnect}
+              onChange={(e) => setAutoReconnect(e.target.checked)}
+            />
+            {t.settings.autoReconnect}
+          </label>
+          {autoReconnect && (
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--muted)" }}>
+              {t.settings.reconnectInterval}
+              <select
+                value={reconnectIntervalSeconds}
+                onChange={(e) => setReconnectIntervalSeconds(Number(e.target.value))}
+                style={{ width: "auto" }}
+              >
+                {reconnectOptions
+                  .sort((a, b) => a - b)
+                  .map((s) => (
+                    <option key={s} value={s}>
+                      {s >= 60 && s % 60 === 0
+                        ? `${s / 60} ${t.settings.minutesUnit}`
+                        : `${s} ${t.settings.secondsUnit}`}
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
+        </div>
         <p className="hint">
           {t.settings.transfersHint} {t.settings.syncHintPrefix} {version}
         </p>

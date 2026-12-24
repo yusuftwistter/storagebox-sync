@@ -227,6 +227,8 @@ fn save_settings(
     transfers: Option<u32>,
     extra_excludes: Option<Vec<String>>,
     language: Option<String>,
+    auto_reconnect: Option<bool>,
+    reconnect_interval_seconds: Option<u64>,
 ) -> Result<Config, String> {
     let en = engine.config().is_en();
     let rclone_path = rclone_path.trim().to_string();
@@ -256,7 +258,14 @@ fn save_settings(
         if let Some(lang) = normalized_lang {
             c.language = lang;
         }
+        if let Some(ar) = auto_reconnect {
+            c.auto_reconnect = ar;
+        }
+        if let Some(secs) = reconnect_interval_seconds {
+            c.reconnect_interval_seconds = secs.clamp(10, 600);
+        }
     })?;
+    engine.reconnect_notify.notify_waiters();
     refresh_tray_menu(&app, updated.is_en());
     Ok(updated)
 }
@@ -361,6 +370,15 @@ fn set_paused(app: AppHandle, engine: EngineState, paused: bool) {
 #[tauri::command]
 fn sync_now(app: AppHandle, id: Option<String>) {
     tauri::async_runtime::spawn(sync::run_all(app, id, false, true));
+}
+
+#[tauri::command]
+fn reconnect_now(app: AppHandle, engine: EngineState) {
+    if engine.has_offline_pairs() {
+        engine.trigger_reconnect_now();
+    } else {
+        tauri::async_runtime::spawn(sync::run_all(app, None, false, true));
+    }
 }
 
 #[tauri::command]
@@ -966,6 +984,7 @@ pub fn run() {
             set_pair_enabled,
             set_paused,
             sync_now,
+            reconnect_now,
             cancel_sync,
             confirm_deletes,
             init_pair,

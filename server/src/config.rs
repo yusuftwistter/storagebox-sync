@@ -64,6 +64,10 @@ pub struct Config {
     pub language: String,
     pub transfers: u32,
     pub extra_excludes: Vec<String>,
+    /// Automatically probe and reconnect when the remote server goes offline.
+    pub auto_reconnect: bool,
+    /// Seconds between automatic offline reconnect checks (10..=600).
+    pub reconnect_interval_seconds: u64,
     pub bind_address: String,
     pub port: u16,
     /// Windows Firewall inbound rule scope: "none" | "local" | "vpn" | "local_vpn" | "any".
@@ -85,6 +89,8 @@ impl Default for Config {
             language: "auto".into(),
             transfers: 8,
             extra_excludes: Vec::new(),
+            auto_reconnect: true,
+            reconnect_interval_seconds: 30,
             bind_address: "127.0.0.1".into(),
             port: 8765,
             firewall_scope: "local_vpn".into(),
@@ -107,6 +113,8 @@ pub struct PublicConfig {
     pub language: String,
     pub transfers: u32,
     pub extra_excludes: Vec<String>,
+    pub auto_reconnect: bool,
+    pub reconnect_interval_seconds: u64,
     pub bind_address: String,
     pub port: u16,
     pub firewall_scope: String,
@@ -125,6 +133,8 @@ impl Config {
             language: self.language.clone(),
             transfers: self.transfers,
             extra_excludes: self.extra_excludes.clone(),
+            auto_reconnect: self.auto_reconnect,
+            reconnect_interval_seconds: self.reconnect_interval_seconds,
             bind_address: self.bind_address.clone(),
             port: self.port,
             firewall_scope: self.firewall_scope.clone(),
@@ -358,6 +368,7 @@ pub fn load(config_dir: &Path) -> Config {
                 pair.remote = normalize_remote_path(&pair.remote);
             }
             cfg.transfers = cfg.transfers.clamp(1, 32);
+            cfg.reconnect_interval_seconds = cfg.reconnect_interval_seconds.clamp(10, 600);
             if cfg.bind_address.trim().is_empty() {
                 cfg.bind_address = "127.0.0.1".into();
             }

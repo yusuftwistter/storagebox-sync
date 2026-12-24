@@ -38,6 +38,8 @@ export interface Config {
   language: LanguageSetting;
   transfers: number;
   extraExcludes: string[];
+  autoReconnect: boolean;
+  reconnectIntervalSeconds: number;
   bindAddress?: string;
   port?: number;
   firewallScope?: string;
@@ -126,6 +128,10 @@ export interface PairStatus {
 export interface Snapshot {
   paused: boolean;
   running: boolean;
+  offline: boolean;
+  reconnecting: boolean;
+  reconnectAttempts: number;
+  nextReconnectSeconds: number | null;
   pairs: Record<string, PairStatus>;
 }
 

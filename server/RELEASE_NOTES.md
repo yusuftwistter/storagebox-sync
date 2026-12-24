@@ -1,16 +1,18 @@
-## Storage Box Sync Server v0.3.0
+## Storage Box Sync Server v0.4.0
 
 Windows Server ve Linux sunucular için **oturum açmadan 7/24 çalışan** servis + gömülü Web yönetim paneli.
 
 ### Yenilikler / What's New
-- **Web Panelinden Tek Tıkla Otomatik Güncelleme (Self-Update):** Yeni `server-v*` sürümü çıktığında üst bildirim çubuğundan veya Ayarlar'dan **Şimdi güncelle**'ye basmanız yeterli. Sunucu yeni ikiliyi indirir, `server-latest.json` içindeki **SHA-256** imzasıyla doğrular, eski dosyanın yerine yazar, servisi otomatik yeniden başlatır ve Web paneli `/api/health` üzerinden yeniden bağlanarak sayfayı yeniler. (Aktif eşitleme sürerken güncellemeyi engeller.)
-- **RDP / SSH için Tam Komut Satırı (CLI) Yönetimi:**
-  - `storagebox-sync-server update` — En son `server-v*` sürümünü indirir, SHA-256 doğrular, servisi durdurup ikiliyi değiştirir ve servisi tekrar başlatır.
-  - `storagebox-sync-server update --check` — Yalnızca güncelleme kontrolü yapar, indirmez.
-  - `storagebox-sync-server update --force` — Aynı sürümde bile yeniden kurulum yapar.
-  - `storagebox-sync-server status` — Sürüm, dinleme adresi, Firewall kapsamı, erişim URL'leri, servis durumu ve klasör sayısını özetler.
-  - `storagebox-sync-server restart-service` — Windows Hizmeti veya Linux `systemd` servisini tek komutla yeniden başlatır.
-- **SHA-256 Bütünlük Doğrulaması:** `server-latest.json` artık Windows ve Linux ikililerinin `checksums` (SHA-256) özetlerini içerir.
+- **Çevrimdışı Otomatik Yeniden Bağlanma (Auto-Reconnect):** Storage Box (SFTP) bağlantısı koptuğunda artık 15 dakika beklemek yerine seçtiğiniz aralıkta (`15 sn` / `30 sn` / `1 dk` / `2 dk` / `5 dk`) hafif TCP bağlantı yoklaması yapar; sunucu geri geldiği **anda** bekleyen eşitlemeleri otomatik başlatır.
+- **Ayarlar'da Yeniden Bağlanma Kontrolü:** Ayarlar → Eşitleme bölümünde **"Sunucu çevrimdışı olunca otomatik yeniden bağlan"** aç/kapa seçeneği ve kontrol aralığı eklendi.
+- **Canlı Çevrimdışı Bildirim Çubuğu ve Hızlı Yeniden Bağlan:** Storage Box çevrimdışıyken kalan deneme geri sayımı ve **Şimdi yeniden bağlan** butonu gösterilir.
+- **Web Paneli ↔ Sunucu Kopma Algılama & Otomatik Kurtarma:** Servis yeniden başladığında veya ağ/NetBird anlık koptuğunda Web paneli canlı **"Sunucu bağlantısı kesildi — otomatik yeniden bağlanılıyor…"** uyarısı gösterir; `/api/health` geri geldiğinde SSE bağlantısını ve tüm durum/log verilerini otomatik yeniler.
+- **Daha Dayanıklı Ağ Algılama ve `rclone` Retry:** `connection reset`, `broken pipe`, `unexpected EOF`, `no route to host`, `connection timed out` gibi SFTP kopmaları doğru şekilde `Çevrimdışı` olarak sınıflandırılır; `rclone` aktarımlarında `--retries 3 --retries-sleep 5s --low-level-retries 5` ile anlık ağ dalgalanmaları tolere edilir; çevrimdışı iken dosya izleyicisi gereksiz eşitleme spam'i yapmaz.
+
+### Güncelleme / Update
+`v0.3.0` kurulu sunucularda Web panelindeki **Şimdi güncelle** butonundan veya komut satırından tek komutla güncelleyebilirsiniz:
+- **Windows:** `& "C:\Program Files\StorageBoxSyncServer\storagebox-sync-server.exe" update`
+- **Linux:** `sudo storagebox-sync-server update`
 
 ### İndirme / Downloads
 - **Windows Server:** `storagebox-sync-server-windows-x64.exe`

@@ -46,7 +46,7 @@ fn is_relevant_event(kind: &EventKind) -> bool {
 fn pair_blocked(engine: &Engine, id: &str) -> bool {
     matches!(
         engine.snapshot().pairs.get(id).map(|s| s.state),
-        Some(PairState::Blocked | PairState::NeedsInit | PairState::Syncing)
+        Some(PairState::Blocked | PairState::NeedsInit | PairState::Syncing | PairState::Offline)
     )
 }
 

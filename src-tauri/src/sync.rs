@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tauri::window::{ProgressBarState, ProgressBarStatus};
@@ -96,7 +96,17 @@ pub struct LogLine {
 pub struct Snapshot {
     pub paused: bool,
     pub running: bool,
+    pub offline: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempts: u32,
+    pub next_reconnect_seconds: Option<u64>,
     pub pairs: HashMap<String, PairStatus>,
+}
+
+#[derive(Default)]
+struct ReconnectState {
+    attempts: u32,
+    next_at: Option<Instant>,
 }
 
 pub struct Engine {
@@ -105,10 +115,13 @@ pub struct Engine {
     logs: Mutex<VecDeque<LogLine>>,
     pending_emit: Mutex<VecDeque<LogLine>>,
     last_tray_badge: Mutex<Option<TrayBadge>>,
+    reconnect: Mutex<ReconnectState>,
     running: AtomicBool,
     pub paused: AtomicBool,
     cancelled: AtomicBool,
+    manual_reconnect: AtomicBool,
     cancel_notify: Arc<Notify>,
+    pub reconnect_notify: Arc<Notify>,
 }
 
 impl Engine {
@@ -119,10 +132,13 @@ impl Engine {
             logs: Mutex::new(VecDeque::new()),
             pending_emit: Mutex::new(VecDeque::new()),
             last_tray_badge: Mutex::new(None),
+            reconnect: Mutex::new(ReconnectState::default()),
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            manual_reconnect: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
+            reconnect_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -155,7 +171,7 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let config = self.config();
         let statuses = self.statuses.lock().unwrap();
-        let pairs = config
+        let pairs: HashMap<String, PairStatus> = config
             .pairs
             .iter()
             .map(|pair| {
@@ -172,11 +188,88 @@ impl Engine {
                 (pair.id.clone(), status)
             })
             .collect();
+        let paused = self.paused.load(Ordering::SeqCst);
+        let running = self.is_running();
+        let offline = pairs.values().any(|s| s.state == PairState::Offline);
+        let reconnecting = offline && config.auto_reconnect && !paused && !running;
+        let rs = self.reconnect.lock().unwrap();
+        let reconnect_attempts = if offline { rs.attempts } else { 0 };
+        let next_reconnect_seconds = if reconnecting {
+            rs.next_at
+                .map(|t| t.saturating_duration_since(Instant::now()).as_secs())
+        } else {
+            None
+        };
         Snapshot {
-            paused: self.paused.load(Ordering::SeqCst),
-            running: self.is_running(),
+            paused,
+            running,
+            offline,
+            reconnecting,
+            reconnect_attempts,
+            next_reconnect_seconds,
             pairs,
         }
+    }
+
+    pub fn has_offline_pairs(&self) -> bool {
+        let config = self.config();
+        let statuses = self.statuses.lock().unwrap();
+        config.pairs.iter().any(|p| {
+            statuses
+                .get(&p.id)
+                .is_some_and(|s| s.state == PairState::Offline)
+        })
+    }
+
+    pub fn has_offline_initialized_pairs(&self) -> bool {
+        let config = self.config();
+        let statuses = self.statuses.lock().unwrap();
+        config.pairs.iter().any(|p| {
+            p.initialized
+                && p.enabled
+                && statuses
+                    .get(&p.id)
+                    .is_some_and(|s| s.state == PairState::Offline)
+        })
+    }
+
+    pub fn clear_uninitialized_offline(&self, en: bool) -> bool {
+        let config = self.config();
+        let mut statuses = self.statuses.lock().unwrap();
+        let mut changed = false;
+        for p in &config.pairs {
+            if !p.initialized
+                && let Some(st) = statuses.get_mut(&p.id)
+                && st.state == PairState::Offline
+            {
+                st.state = PairState::NeedsInit;
+                st.message = Some(
+                    tr_en(
+                        en,
+                        "Bağlantı geri geldi — ilk eşitlemeyi tekrar başlatabilirsin",
+                        "Connection restored — you can start initial sync again",
+                    )
+                    .to_string(),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn trigger_reconnect_now(&self) {
+        {
+            let mut rs = self.reconnect.lock().unwrap();
+            rs.next_at = Some(Instant::now());
+        }
+        self.manual_reconnect.store(true, Ordering::SeqCst);
+        self.reconnect_notify.notify_waiters();
+    }
+
+    fn reset_reconnect(&self) {
+        let mut rs = self.reconnect.lock().unwrap();
+        rs.attempts = 0;
+        rs.next_at = None;
     }
 
     fn state_of(&self, id: &str) -> Option<PairState> {
@@ -377,7 +470,15 @@ fn tray_text(snapshot: &Snapshot, en: bool) -> String {
     let summary = if snapshot.paused {
         tr_en(en, "Duraklatıldı", "Paused")
     } else if states.contains(&PairState::Offline) {
-        tr_en(en, "Çevrimdışı", "Offline")
+        if snapshot.reconnecting {
+            tr_en(
+                en,
+                "Çevrimdışı (yeniden bağlanılıyor…)",
+                "Offline (reconnecting…)",
+            )
+        } else {
+            tr_en(en, "Çevrimdışı", "Offline")
+        }
     } else if states.contains(&PairState::Error) {
         tr_en(en, "Sorun var", "Error")
     } else if states.contains(&PairState::Blocked) {
@@ -866,10 +967,21 @@ fn classify_lang(output: &str, en: bool) -> (PairState, String) {
         "dial tcp",
         "no such host",
         "connection refused",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
         "network is unreachable",
+        "network is down",
+        "no route to host",
         "host is down",
         "temporary failure in name resolution",
         "i/o timeout",
+        "connection timed out",
+        "operation timed out",
+        "deadline exceeded",
+        "tls handshake timeout",
+        "couldn't connect ssh",
+        "ssh: handshake failed",
     ];
     // Auth failures also contain "couldn't connect SSH", so they must be matched before network errors.
     if lower.contains("unable to authenticate") || lower.contains("knownhosts") {
@@ -967,6 +1079,12 @@ fn common_args(config: &Config, dry_run: bool) -> Vec<String> {
         "15s".into(),
         "--timeout".into(),
         "1m".into(),
+        "--retries".into(),
+        "3".into(),
+        "--retries-sleep".into(),
+        "5s".into(),
+        "--low-level-retries".into(),
+        "5".into(),
         "--transfers".into(),
         transfers.to_string(),
         "--checkers".into(),
@@ -1420,21 +1538,163 @@ async fn init_pair_inner(
     Ok(out.output)
 }
 
+async fn probe_remote_reachable(config: &Config) -> bool {
+    let host = config.remote.host.trim();
+    if host.is_empty() {
+        return true;
+    }
+    let port = if config.remote.port == 0 {
+        23
+    } else {
+        config.remote.port
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 pub fn start_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut last_run: Option<Instant> = None;
+        let mut last_wall = SystemTime::now();
         loop {
-            let engine = engine(&app);
-            let interval = Duration::from_secs(engine.config().interval_minutes.max(1) * 60);
-            let due = last_run.is_none_or(|t| t.elapsed() >= interval);
-            if due
-                && !engine.paused.load(Ordering::SeqCst)
-                && run_all(app.clone(), None, false, false).await
+            let eng = engine(&app);
+            let reconnect_notify = eng.reconnect_notify.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = reconnect_notify.notified() => {}
+            }
+
+            // Detect OS sleep/hibernate resume via wall-clock jump (>90s in a 2s tick).
+            let now_wall = SystemTime::now();
+            let resumed_from_sleep = now_wall
+                .duration_since(last_wall)
+                .is_ok_and(|d| d > Duration::from_secs(90));
+            last_wall = now_wall;
+
+            let manual_wake = eng.manual_reconnect.swap(false, Ordering::SeqCst);
+            let cfg = eng.config();
+            let en = cfg.is_en();
+
+            if eng.paused.load(Ordering::SeqCst) || eng.is_running() {
+                continue;
+            }
+
+            if eng.has_offline_pairs() {
+                if !cfg.auto_reconnect && !manual_wake {
+                    let had_schedule = {
+                        let mut rs = eng.reconnect.lock().unwrap();
+                        let had = rs.next_at.is_some();
+                        rs.next_at = None;
+                        had
+                    };
+                    if had_schedule {
+                        emit_state(&app);
+                    }
+                    // Still allow regular interval_minutes schedule to retry if due.
+                    let interval = Duration::from_secs(cfg.interval_minutes.max(1) * 60);
+                    let due = last_run.is_none_or(|t| t.elapsed() >= interval);
+                    if due && run_all(app.clone(), None, false, false).await {
+                        last_run = Some(Instant::now());
+                    }
+                    continue;
+                }
+
+                let recon_secs = cfg.reconnect_interval_seconds.clamp(10, 600);
+                let now_inst = Instant::now();
+                let should_probe = {
+                    let mut rs = eng.reconnect.lock().unwrap();
+                    if manual_wake || resumed_from_sleep {
+                        true
+                    } else if let Some(next_at) = rs.next_at {
+                        // Clamp if user lowered reconnect_interval_seconds in Settings.
+                        let max_at = now_inst + Duration::from_secs(recon_secs);
+                        if next_at > max_at {
+                            rs.next_at = Some(max_at);
+                        }
+                        now_inst >= rs.next_at.unwrap()
+                    } else {
+                        rs.next_at = Some(now_inst + Duration::from_secs(recon_secs));
+                        false
+                    }
+                };
+
+                if !should_probe {
+                    emit_state(&app);
+                    continue;
+                }
+
+                let attempt = {
+                    let mut rs = eng.reconnect.lock().unwrap();
+                    rs.attempts = rs.attempts.saturating_add(1);
+                    rs.next_at = None;
+                    rs.attempts
+                };
+                emit_state(&app);
+
+                if probe_remote_reachable(&cfg).await {
+                    log(
+                        &app,
+                        None,
+                        tr_en(
+                            en,
+                            "Sunucu bağlantısı geri geldi — eşitleme yeniden başlatılıyor",
+                            "Server connection restored — resuming sync",
+                        ),
+                    );
+                    eng.reset_reconnect();
+                    let cleared_init = eng.clear_uninitialized_offline(en);
+                    if eng.has_offline_initialized_pairs() {
+                        if run_all(app.clone(), None, false, manual_wake).await {
+                            last_run = Some(Instant::now());
+                        }
+                    } else if cleared_init {
+                        emit_state(&app);
+                    }
+                } else {
+                    {
+                        let mut rs = eng.reconnect.lock().unwrap();
+                        rs.next_at = Some(Instant::now() + Duration::from_secs(recon_secs));
+                    }
+                    if manual_wake || attempt == 1 || attempt == 3 || attempt.is_multiple_of(5) {
+                        log(
+                            &app,
+                            None,
+                            if en {
+                                format!(
+                                    "Server still unreachable (attempt #{attempt}); retrying in {recon_secs}s"
+                                )
+                            } else {
+                                format!(
+                                    "Sunucuya hâlâ ulaşılamıyor (deneme #{attempt}); {recon_secs} sn sonra tekrar denenecek"
+                                )
+                            },
+                        );
+                    }
+                    emit_state(&app);
+                }
+                continue;
+            }
+
             {
+                let mut rs = eng.reconnect.lock().unwrap();
+                if rs.attempts > 0 || rs.next_at.is_some() {
+                    rs.attempts = 0;
+                    rs.next_at = None;
+                }
+            }
+
+            let interval = Duration::from_secs(cfg.interval_minutes.max(1) * 60);
+            let due = resumed_from_sleep || last_run.is_none_or(|t| t.elapsed() >= interval);
+            if due && run_all(app.clone(), None, false, false).await {
                 last_run = Some(Instant::now());
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
 }
@@ -1462,6 +1722,13 @@ mod tests {
     fn unknown_host_is_offline() {
         let out = "CRITICAL: Failed to create file system for destination \":sftp,host=nonexistent.invalid\": NewFs: couldn't connect SSH: dial tcp: lookup nonexistent.invalid: no such host";
         assert!(state(out) == PairState::Offline);
+    }
+
+    #[test]
+    fn connection_reset_and_broken_pipe_are_offline() {
+        assert!(state("ERROR : sftp: read tcp 1.2.3.4:23: connection reset by peer") == PairState::Offline);
+        assert!(state("ERROR : write tcp: broken pipe") == PairState::Offline);
+        assert!(state("ERROR : ssh: unexpected EOF") == PairState::Offline);
     }
 
     #[test]
